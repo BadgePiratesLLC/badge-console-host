@@ -27,6 +27,24 @@ fs.writeFileSync(
 );
 
 const { start, stop } = await import('../src/server.mjs');
+const { updateConfig } = await import('../src/config-store.mjs');
+
+// Every test below shares this file's one scratch config (set once, above)
+// rather than getting its own — so without this, the NEXT test's start()
+// calls reconcileOrphans(), which calls getCards() against whatever
+// cfg.badge.host/port THIS test's pairing left behind, pointing at a fake
+// badge server that this test's own cleanup just closed. getCards() is
+// timeout-bounded (badge-client.mjs, 5s), so it was never a true hang, but
+// ~20 tests each eating up to 5 real seconds on a dead port is what was
+// blowing well past CI's actual budget for this file (observed: 30+ min on
+// GH's ubuntu-latest runner, Nexus a82205d6 PR #19). Clearing the pairing
+// here means the next test's reconcileOrphans() sees cfg.badge.host unset
+// and returns immediately instead of waiting out that timeout.
+async function teardown(badge) {
+  await stop();
+  await new Promise((resolve) => badge.server.close(resolve));
+  updateConfig((cfg) => { cfg.badge = { host: null, port: null, paired: false }; });
+}
 
 // validCode/deviceToken mirror what a real badge's AuthToken does (Nexus
 // 2f45b023): a short-lived pairing code exchanged over POST /pair for the
@@ -92,10 +110,7 @@ test('pair -> enable openclaw feed -> test -> badge receives a real POST /cards'
 
   const hostPort = 41731;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
 
   const base = `http://127.0.0.1:${hostPort}`;
 
@@ -152,10 +167,7 @@ test('a wrong pairing code fails pairing cleanly and never stores a token', asyn
   const hostPort = 41732;
   await start(hostPort);
   const base = `http://127.0.0.1:${hostPort}`;
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
 
   const res = await fetch(`${base}/api/badge/pair`, {
     method: 'POST',
@@ -178,10 +190,7 @@ test('disabling a feed evicts its cards from the badge via the real /api/feeds/:
 
   const hostPort = 41734;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -221,10 +230,7 @@ test('GET /api/state reports haOverlap when the host HA plugin and the firmware 
 
   const hostPort = 41735;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -253,10 +259,7 @@ test('GET /api/state reports no haOverlap when the host HA plugin entity is not 
 
   const hostPort = 41736;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -314,10 +317,7 @@ test('GET /api/cards returns console order, enriched with ownerId, and marks a b
 
   const hostPort = 41737;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -358,10 +358,7 @@ test('POST /api/cards/reorder persists and pushes a new order for managed cards,
 
   const hostPort = 41738;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -408,10 +405,7 @@ test('POST /api/cards/:id/remove disables a single-instance feed (order=feed sco
 
   const hostPort = 41739;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -443,10 +437,7 @@ test('POST /api/cards/:id/remove on a multi-instance feed (stocks) drops just th
 
   const hostPort = 41740;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -477,10 +468,7 @@ test('POST /api/cards/:id/remove on a badge-direct id is rejected with a clear m
 
   const hostPort = 41741;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -502,10 +490,7 @@ test('POST /api/cards/add enables a not-yet-enabled single-instance feed with th
 
   const hostPort = 41742;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -534,10 +519,7 @@ test('POST /api/cards/add routes to addCardValue for an already-enabled multi-in
 
   const hostPort = 41743;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -569,10 +551,7 @@ test('POST /api/cards/add rejects a second instance of an already-enabled single
 
   const hostPort = 41744;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -602,10 +581,7 @@ test('saving the homeassistant feed is rejected when its entity already matches 
 
   const hostPort = 41745;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -638,10 +614,7 @@ test('POST /api/cards/add is rejected when the homeassistant entity already matc
 
   const hostPort = 41746;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
