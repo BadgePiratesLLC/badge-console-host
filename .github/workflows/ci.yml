@@ -22,14 +22,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # --test-timeout: a hung test used to burn the full default 6h job
-      # timeout with zero signal (Nexus a82205d6 PR #19 — ubuntu-latest
-      # specifically ran silent for 30+ min with no failing assertion). 2
-      # minutes is generous — this suite's real I/O (badge-client.mjs,
-      # credential-store.mjs) already bounds itself to single-digit seconds
-      # per call — but 30s proved too tight on a loaded ubuntu-latest
-      # runner and its own cancellation corrupted shared server state
-      # (ERR_SERVER_ALREADY_LISTEN cascading into later tests in the same
-      # file). The job-level timeout-minutes above is the backstop for a
-      # hang below node --test itself.
-      - run: node --test --test-timeout=120000
+      # --test-timeout exists as a backstop against a genuine hang, not to
+      # chase normal CI variance (Nexus a82205d6 PR #19): the --test-timeout
+      # value applies to node:test's per-FILE wrapper too when running the
+      # whole suite via plain `node --test`, so it has to cover the sum of
+      # every subtest in the heaviest file (server-e2e.test.mjs, ~170 real
+      # listen/pair/push/close cycles), not just one. 30s and then 120s both
+      # proved too tight and cancelled otherwise-passing runs mid-flight,
+      # leaving the shared http.Server singleton mid-listen and cascading
+      # into ERR_SERVER_ALREADY_LISTEN on every later test in that file.
+      # Checked against this repo's actual run history: macos-latest's own
+      # baseline for this same suite (no card-management changes) already
+      # takes 3m17s, and a real unbounded run of this PR's suite took 4m32s
+      # and passed — so 5 minutes is a real ceiling with margin, not a
+      # number picked to make a flake go away. The job-level timeout-minutes
+      # above remains the backstop for a hang below node --test itself.
+      - run: node --test --test-timeout=300000
