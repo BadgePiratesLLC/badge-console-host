@@ -251,6 +251,7 @@ test('handleEdit() explicitly removes the stale old-id card from the badge when 
   const badge = fakeBadgeServer();
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     // Leaving badge.host pointed at this now-closed server would break
     // every later test's runOnce() in this file (loadConfig() re-reads
@@ -301,6 +302,7 @@ test('a plain runOnce() cleans up an id the plugin stops pushing, not just an ex
   const badge = fakeBadgeServer();
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -344,6 +346,7 @@ test('handleEdit() does not emit a stale-id removal when the edited card keeps t
   const badge = fakeBadgeServer();
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -507,6 +510,7 @@ test('a plugin that stops pushing an id across a restart still gets it cleaned u
   const badge = fakeBadgeServer();
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -552,6 +556,7 @@ test('evictFeed() removes every id the feed owns and clears it from cardOwner', 
   const badge = fakeBadgeServer();
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -621,6 +626,7 @@ test('reconcileOrphans() evicts a prefixed id with no ownership record at all (p
   const badge = fakeBadgeServerWithCards([{ id: 'ha-action-light_officeb', title: 'stale' }]);
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -644,6 +650,7 @@ test('reconcileOrphans() evicts an id whose owning feed is now disabled', async 
   const badge = fakeBadgeServerWithCards([{ id: 'stocks-aapl', title: 'frozen' }]);
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -668,6 +675,7 @@ test('reconcileOrphans() leaves an id alone when its owning feed is enabled, let
   const badge = fakeBadgeServerWithCards([{ id: 'stocks-aapl', title: 'still owned' }]);
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });
@@ -691,6 +699,7 @@ test('reconcileOrphans() leaves an id alone when it does not match any registere
   const badge = fakeBadgeServerWithCards([{ id: 'firmware-builtin-clock', title: 'not ours' }]);
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
   });

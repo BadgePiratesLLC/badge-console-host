@@ -24,8 +24,14 @@ function timeUntil(ms) {
   return `in ${Math.round(s / 60)}m`;
 }
 
+let lastFeeds = []; // Nexus a82205d6: the add-card picker and its settings
+// form are built from the same plugin list /api/state already fetches —
+// cached here so loadCards() (on its own poll cadence) doesn't need a
+// second round trip just to know each plugin's label/settingsSchema.
+
 async function loadState() {
   const state = await api('/api/state');
+  lastFeeds = state.feeds;
   renderBadge(state.badge);
   renderFeeds(state.feeds);
   renderHaOverlap(state.haOverlap || []);
@@ -36,7 +42,247 @@ async function loadState() {
     document.getElementById('badge-ota-status').textContent = '';
   }
   loadSelfUpdateStatus();
+  loadCards();
 }
+
+// Nexus a82205d6: the card list is read straight off the badge's own GET
+// /cards (see server.mjs's /api/cards handler) — "what's shown matches
+// the list" is true by construction, there is no separate host-side idea
+// of the card list to drift out of sync with the console.
+async function loadCards() {
+  const container = document.getElementById('cards-list');
+  let cards, paired;
+  try {
+    ({ cards, paired } = await api('/api/cards'));
+  } catch (e) {
+    container.innerHTML = `<p class="status-line warn">Could not load cards: ${e.message}</p>`;
+    return;
+  }
+  if (!paired) {
+    container.innerHTML = '<p class="status-line">Pair with your badge above to see its cards here.</p>';
+    return;
+  }
+  renderCards(cards);
+}
+
+function renderCards(cards) {
+  const container = document.getElementById('cards-list');
+  container.innerHTML = '';
+
+  if (cards.length === 0) {
+    container.innerHTML = '<p class="status-line">No cards yet — use "+ Add a card" below.</p>';
+    return;
+  }
+
+  // Nexus a82205d6 Codex review: render in the badge's own order instead
+  // of splitting into "managed" then "unmanaged" groups — grouping moved
+  // a badge-direct card that sits in the middle of the console's order to
+  // the bottom of this list, which broke AC5 ("what's shown matches the
+  // list, in that order"). Each row's own 'unmanaged' class still marks
+  // badge-direct cards read-only in place (see renderCardRow below).
+  const managed = cards.filter((c) => c.reorderable);
+  cards.forEach((card) => {
+    container.appendChild(renderCardRow(card, managed, managed.indexOf(card)));
+  });
+}
+
+async function moveCard(sortedCards, id, direction) {
+  const idx = sortedCards.findIndex((c) => c.id === id);
+  const swapIdx = idx + direction;
+  if (swapIdx < 0 || swapIdx >= sortedCards.length) return;
+  const reordered = [...sortedCards];
+  [reordered[idx], reordered[swapIdx]] = [reordered[swapIdx], reordered[idx]];
+  await api('/api/cards/reorder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ moves: reordered.map((c, i) => ({ id: c.id, order: i })) }),
+  });
+  loadCards();
+}
+
+function renderCardRow(card, sortedCards, index) {
+  const div = document.createElement('div');
+  div.className = 'card-row' + (card.reorderable ? '' : ' unmanaged');
+
+  if (card.reorderable) {
+    const btns = document.createElement('div');
+    btns.className = 'order-btns';
+    btns.innerHTML = `
+      <button data-role="move-up" title="Move up" ${index === 0 ? 'disabled' : ''}>&uarr;</button>
+      <button data-role="move-down" title="Move down" ${index === sortedCards.length - 1 ? 'disabled' : ''}>&darr;</button>
+    `;
+    btns.querySelector('[data-role="move-up"]').addEventListener('click', () => moveCard(sortedCards, card.id, -1));
+    btns.querySelector('[data-role="move-down"]').addEventListener('click', () => moveCard(sortedCards, card.id, 1));
+    div.appendChild(btns);
+  }
+
+  // Nexus a82205d6 Codex review (P1): card title/subtitle/value can come
+  // straight from a badge-direct HA entity's friendly_name/state, which
+  // is attacker-controllable — textContent, never innerHTML, for any of it.
+  const info = document.createElement('div');
+  info.className = 'card-info';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'card-title';
+  titleEl.textContent = card.title;
+  info.appendChild(titleEl);
+
+  const pillEl = document.createElement('span');
+  pillEl.className = card.ownerLabel ? 'pill owner' : 'pill';
+  pillEl.textContent = card.ownerLabel || 'badge-direct';
+  info.appendChild(pillEl);
+
+  const subBits = [card.subtitle, card.value !== undefined && card.value !== '' ? `${card.value}${card.unit || ''}` : null].filter(Boolean);
+  const subEl = document.createElement('div');
+  subEl.className = 'card-sub';
+  subEl.textContent = subBits.join(' · ');
+  info.appendChild(subEl);
+
+  div.appendChild(info);
+
+  if (card.removable) {
+    const removeBtn = document.createElement('button');
+    removeBtn.textContent = 'Remove';
+    removeBtn.addEventListener('click', async () => {
+      const msg = card.removeScope === 'feed'
+        ? `Remove "${card.title}"? This is this feed's only card, so this turns the whole feed off.`
+        : `Remove "${card.title}"?`;
+      if (!confirm(msg)) return;
+      removeBtn.disabled = true;
+      try {
+        await api(`/api/cards/${encodeURIComponent(card.id)}/remove`, { method: 'POST' });
+        loadState();
+      } catch (e) {
+        alert(`Could not remove: ${e.message}`);
+        removeBtn.disabled = false;
+      }
+    });
+    div.appendChild(removeBtn);
+  }
+
+  return div;
+}
+
+const ADD_VALUE_LABEL = {
+  stocks: 'Stock symbol (e.g. AAPL)',
+  worldclock: 'City name (e.g. Tokyo)',
+};
+
+function closeAddCardForm() {
+  const wrapper = document.getElementById('add-card-form');
+  wrapper.style.display = 'none';
+  wrapper.innerHTML = '';
+}
+
+function renderAddCardForm(plugin) {
+  // A sibling of the picker, not a replacement for it (Nexus a82205d6) —
+  // this only fills the picked-plugin's own detail area so choosing a
+  // different plugin afterward doesn't need the picker itself rebuilt.
+  const detail = document.getElementById('add-card-detail');
+  detail.innerHTML = '';
+
+  const feedState = lastFeeds.find((f) => f.id === plugin.id);
+  const alreadyOn = !!feedState?.config.enabled;
+
+  if (alreadyOn && typeof ADD_VALUE_LABEL[plugin.id] !== 'string') {
+    detail.innerHTML = `<p class="status-line">${plugin.label} is already on your console — edit it from the Feeds section below instead of adding another.</p>`;
+    return;
+  }
+
+  const title = document.createElement('p');
+  title.innerHTML = `<strong>Add: ${plugin.label}</strong>`;
+  detail.appendChild(title);
+
+  if (alreadyOn) {
+    // Multi-instance feed (stocks, world clock) already has at least one
+    // card — this is addCardValue's one-value-at-a-time flow, same as the
+    // badge's own layout editor "+ Add" (Nexus 281ee5a2).
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `<label>${ADD_VALUE_LABEL[plugin.id]} <input type="text" data-role="add-value"></label><button data-role="submit">Add</button>`;
+    const resultEl = document.createElement('div');
+    resultEl.className = 'result';
+    row.querySelector('[data-role="submit"]').addEventListener('click', async () => {
+      const value = row.querySelector('[data-role="add-value"]').value.trim();
+      if (!value) return;
+      try {
+        await api('/api/cards/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pluginId: plugin.id, value }),
+        });
+        closeAddCardForm();
+        loadState();
+      } catch (e) {
+        resultEl.textContent = e.message;
+      }
+    });
+    detail.appendChild(row);
+    detail.appendChild(resultEl);
+    return;
+  }
+
+  // Not enabled yet — this card's settings form doubles as "turn the feed
+  // on": the same settingsSchema the Feeds page renders per-field, just
+  // submitted as one enable+settings call instead of one field at a time.
+  const settings = {};
+  for (const setting of plugin.settingsSchema) {
+    if (setting.type === 'stock-symbols') continue; // stocks starts empty, add its first symbol after enabling below
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `<label>${setting.label} <input type="text" value="${setting.default || ''}" data-key="${setting.key}"></label>`;
+    row.querySelector('input').addEventListener('change', (e) => { settings[setting.key] = e.target.value; });
+    settings[setting.key] = setting.default || '';
+    detail.appendChild(row);
+  }
+
+  const resultEl = document.createElement('div');
+  resultEl.className = 'result';
+  const submitBtn = document.createElement('button');
+  submitBtn.textContent = 'Add';
+  submitBtn.addEventListener('click', async () => {
+    try {
+      await api('/api/cards/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pluginId: plugin.id, settings }),
+      });
+      closeAddCardForm();
+      await loadState();
+      const refreshed = lastFeeds.find((f) => f.id === plugin.id);
+      if (refreshed && missingRequiredCredential(refreshed)) {
+        alert(`${plugin.label} added — it needs an API key before it'll show real data. Scroll to Feeds below to add it.`);
+      }
+    } catch (e) {
+      resultEl.textContent = e.message;
+    }
+  });
+  detail.appendChild(submitBtn);
+  detail.appendChild(resultEl);
+}
+
+document.getElementById('add-card-btn').addEventListener('click', () => {
+  const wrapper = document.getElementById('add-card-form');
+  if (wrapper.style.display !== 'none') { closeAddCardForm(); return; }
+  wrapper.style.display = '';
+  wrapper.innerHTML = '';
+  const picker = document.createElement('div');
+  picker.className = 'add-card-picker';
+  for (const plugin of lastFeeds) {
+    const btn = document.createElement('button');
+    btn.textContent = plugin.label;
+    btn.addEventListener('click', () => {
+      picker.querySelectorAll('button').forEach((b) => b.classList.remove('selected'));
+      btn.classList.add('selected');
+      renderAddCardForm(plugin);
+    });
+    picker.appendChild(btn);
+  }
+  const detail = document.createElement('div');
+  detail.id = 'add-card-detail';
+  wrapper.appendChild(picker);
+  wrapper.appendChild(detail);
+});
 
 // Nexus b1ad1a04: this app's own update check (vs. the badge firmware's,
 // above) — GitHub Releases only, check-and-prompt, never a silent

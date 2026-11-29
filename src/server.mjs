@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import sea from 'node:sea';
 import { loadConfig, saveConfig, updateConfig, getFeedConfig } from './config-store.mjs';
 import { setSecret, deleteSecret, hasSecret } from './credential-store.mjs';
-import { exchangePairCode, setBadgeToken, getOtaStatus, checkBadgeForUpdate, triggerBadgeUpdate, getHaStatus } from './badge-client.mjs';
+import { exchangePairCode, setBadgeToken, getOtaStatus, checkBadgeForUpdate, triggerBadgeUpdate, getHaStatus, getCards } from './badge-client.mjs';
 import { browse as mdnsBrowse } from './mdns.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
@@ -110,6 +110,29 @@ async function findHaOverlap(cfg) {
   }
 }
 
+// Nexus a82205d6 Codex review: the homeassistant feed can be turned on
+// from two save paths now — the Feeds page's POST /api/feeds/homeassistant
+// and the Cards page's POST /api/cards/add — and only the first one ran
+// this check, so the add-card picker could still create the exact
+// badge/host double-watch this ticket is meant to stop. Both call sites
+// share this instead of each carrying their own copy.
+async function rejectHaOverlap(cfg, nextSettings, willBeEnabled) {
+  if (!cfg.badge.paired || !cfg.badge.host || !willBeEnabled) return null;
+  const candidateEntities = [nextSettings.stateEntityId, nextSettings.actionEntityId].filter(Boolean);
+  if (candidateEntities.length === 0) return null;
+  try {
+    const status = await getHaStatus(cfg.badge.host, cfg.badge.port);
+    const firmwareEntities = new Set((status.entities || []).map((e) => e.id));
+    const clash = candidateEntities.find((id) => firmwareEntities.has(id));
+    if (clash) {
+      return `"${clash}" is already watched directly by the badge's own Home Assistant connection — using it here would create a duplicate card. Pick a different entity, or remove it from the badge's own HA setup first.`;
+    }
+  } catch {
+    // unreachable / older firmware without /ha-status — fall through
+  }
+  return null;
+}
+
 async function handleApi(req, res, pathname) {
   // --- Plugins / feeds ---
   if (pathname === '/api/state' && req.method === 'GET') {
@@ -125,6 +148,169 @@ async function handleApi(req, res, pathname) {
     }
     const haOverlap = await findHaOverlap(cfg);
     return sendJson(res, 200, { feeds: withCreds, badge: { host: cfg.badge.host, port: cfg.badge.port, paired: cfg.badge.paired }, version: VERSION, haOverlap });
+  }
+
+  // --- Cards (Nexus a82205d6): the one list Kevin actually wants — every
+  // card as it exists on the console right now, in console order, instead
+  // of the Feeds page's per-plugin settings view. Read straight off the
+  // badge's own GET /cards (ground truth, same call reconcileOrphans()
+  // uses) rather than re-deriving it from this host's config, so "what's
+  // shown matches the list" (AC5) is true by construction — there is no
+  // separate host-side notion of the card list to drift out of sync.
+  //
+  // A card with no `ownerId` (cardOwner has no entry for its id) is one
+  // the badge watches directly over its own Home Assistant connection
+  // (POST /ha-config, provisioned outside this app entirely — see
+  // findHaOverlap()'s header comment) — this app has no settings for it
+  // and no way to remove it, so it's listed read-only.
+  if (pathname === '/api/cards' && req.method === 'GET') {
+    const cfg = loadConfig();
+    if (!cfg.badge.paired || !cfg.badge.host) {
+      return sendJson(res, 200, { cards: [], paired: false });
+    }
+    let liveCards;
+    try {
+      liveCards = await getCards(cfg.badge.host, cfg.badge.port);
+    } catch (e) {
+      return sendJson(res, 502, { error: `Could not reach the badge: ${e.message}` });
+    }
+    if (!Array.isArray(liveCards)) liveCards = [];
+    const cards = liveCards
+      .filter((c) => c && c.id)
+      .map((c) => {
+        const ownerId = runtime.cardOwner.get(c.id) || null;
+        const plugin = ownerId ? PLUGINS.find((p) => p.id === ownerId) : null;
+        return {
+          id: c.id,
+          title: c.title || c.id,
+          subtitle: c.subtitle || '',
+          value: c.value,
+          unit: c.unit,
+          type: c.type,
+          icon: c.icon,
+          order: typeof c.order === 'number' ? c.order : 0,
+          ownerId,
+          ownerLabel: plugin ? plugin.label : null,
+          // A single-instance plugin (weather, sports, openai, ...) has no
+          // removeCardValue — its one card only goes away by disabling the
+          // whole feed, same effect, different lever (see POST
+          // /api/cards/:id/remove below).
+          removable: !!plugin,
+          removeScope: !plugin ? null : typeof plugin.removeCardValue === 'function' ? 'instance' : 'feed',
+          reorderable: !!plugin,
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+    return sendJson(res, 200, { cards, paired: true });
+  }
+
+  // Drag/reorder or up-down buttons from the app's own Cards list — the
+  // exact same handleMove() the badge-served layout editor's drag relay
+  // calls (Nexus 281ee5a2 slice 3, action-server.mjs's POST /move), just
+  // invoked directly instead of over the LAN/token-gated channel since
+  // this call already originates from the trusted localhost config page.
+  // Persists to cfg.cardOverrides and re-pushes immediately — no badge
+  // reboot involved either way.
+  if (pathname === '/api/cards/reorder' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    if (!Array.isArray(body.moves) || body.moves.length === 0) {
+      return sendJson(res, 400, { error: 'missing moves array' });
+    }
+    // A badge-direct card (no owning plugin) has nothing for handleMove()
+    // to re-poll/push through — silently drop those rather than failing
+    // the whole reorder over one unmanaged card caught in the drag.
+    const moves = body.moves.filter((m) => m && typeof m.id === 'string' && runtime.cardOwner.has(m.id));
+    if (moves.length === 0) {
+      return sendJson(res, 400, { error: 'none of the moved cards are managed by this app' });
+    }
+    try {
+      await runtime.handleMove(moves);
+      return sendJson(res, 200, { ok: true, moved: moves.length });
+    } catch (e) {
+      return sendJson(res, 502, { ok: false, error: e.message });
+    }
+  }
+
+  // Remove a card: stocks/HA-entity/world-clock/sports instances with
+  // their own removeCardValue drop just that one slot (handleEdit's
+  // existing delete path); everything else is a single-card feed, where
+  // "remove this card" and "turn the feed off" are the same action — same
+  // enabled:false + evictFeed() the Feeds page's own toggle already uses,
+  // so the removal is immediate and (persisted in cfg.feeds[x].enabled /
+  // cfg.cardOverrides) survives a host restart either way.
+  if (pathname.match(/^\/api\/cards\/[^/]+\/remove$/) && req.method === 'POST') {
+    const cardId = decodeURIComponent(pathname.split('/')[3]);
+    const pluginId = runtime.cardOwner.get(cardId);
+    if (!pluginId) {
+      return sendJson(res, 400, {
+        error: 'This card comes from the badge\'s own Home Assistant connection, not this app — there\'s nothing here to remove. Remove it from the badge\'s own HA setup instead.',
+      });
+    }
+    const plugin = PLUGINS.find((p) => p.id === pluginId);
+    if (!plugin) return sendJson(res, 404, { error: 'no such plugin' });
+    try {
+      if (typeof plugin.removeCardValue === 'function') {
+        await runtime.handleEdit(cardId, { delete: true });
+      } else {
+        updateConfig((cfg) => {
+          const feedCfg = getFeedConfig(pluginId, { intervalSeconds: plugin.defaultIntervalSeconds });
+          feedCfg.enabled = false;
+          cfg.feeds[pluginId] = feedCfg;
+        });
+        runtime.reschedule();
+        await runtime.evictFeed(pluginId);
+      }
+      return sendJson(res, 200, { ok: true });
+    } catch (e) {
+      return sendJson(res, 502, { ok: false, error: e.message });
+    }
+  }
+
+  // Add a card: pick a feed type (weather, sports team, stock, HA entity,
+  // OpenAI, clock, ...) and its settings (Nexus a82205d6, folding in
+  // 281ee5a2's add-card flow for the app's own UI rather than the badge-
+  // served layout editor). A feed with no card yet gets enabled with the
+  // submitted settings — the same effect as flipping it on from the Feeds
+  // page, just from this form. A feed that already has its one card only
+  // accepts a second instance if its plugin supports addCardValue (stocks,
+  // worldclock); everything else is single-instance by design and this
+  // just says so rather than silently doing nothing.
+  if (pathname === '/api/cards/add' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const { pluginId, value, settings } = body;
+    const plugin = PLUGINS.find((p) => p.id === pluginId);
+    if (!plugin) return sendJson(res, 404, { error: 'no such feed' });
+    const feedCfg = getFeedConfig(pluginId, { intervalSeconds: plugin.defaultIntervalSeconds });
+
+    if (!feedCfg.enabled) {
+      if (pluginId === 'homeassistant') {
+        const cfg = loadConfig();
+        const nextSettings = { ...feedCfg.settings, ...(settings && typeof settings === 'object' ? settings : {}) };
+        const overlapError = await rejectHaOverlap(cfg, nextSettings, true);
+        if (overlapError) return sendJson(res, 409, { error: overlapError });
+      }
+      updateConfig((cfg) => {
+        const fc = getFeedConfig(pluginId, { intervalSeconds: plugin.defaultIntervalSeconds });
+        fc.enabled = true;
+        if (settings && typeof settings === 'object') fc.settings = { ...fc.settings, ...settings };
+        cfg.feeds[pluginId] = fc;
+      });
+      runtime.reschedule();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (typeof plugin.addCardValue !== 'function') {
+      return sendJson(res, 400, { error: `${plugin.label} is already on your console — edit it in the list instead of adding another.` });
+    }
+    if (typeof value !== 'string' || !value) {
+      return sendJson(res, 400, { error: 'missing value' });
+    }
+    try {
+      await runtime.handleAdd(pluginId, value);
+      return sendJson(res, 200, { ok: true });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
   }
 
   // --- Self-update (Nexus b1ad1a04): check GitHub Releases for this app's
@@ -147,6 +333,25 @@ async function handleApi(req, res, pathname) {
     const plugin = PLUGINS.find((p) => p.id === feedId);
     if (!plugin) return sendJson(res, 404, { error: 'no such feed' });
     const body = await readJsonBody(req);
+
+    // Nexus a82205d6: block a NEW HA double-watch at save time instead of
+    // only warning about one that already happened — findHaOverlap()'s
+    // banner (Nexus 831d8e1a item 3) tells the buyer after the fact that
+    // the badge's own /ha-config direct watch collides with this feed, but
+    // never stops the save that caused it. That passive warning is the
+    // actual root cause this ticket traced Kevin's "Bookshelf x3 / office
+    // temp x2" complaint to — the badge was never told to watch an entity
+    // once instead of twice. Best-effort: never blocks a save just because
+    // the badge is unreachable or on older firmware without /ha-status.
+    if (feedId === 'homeassistant' && (body.enabled || body.settings)) {
+      const cfg = loadConfig();
+      const current = getFeedConfig('homeassistant', { intervalSeconds: plugin.defaultIntervalSeconds });
+      const nextSettings = { ...current.settings, ...(body.settings || {}) };
+      const willBeEnabled = typeof body.enabled === 'boolean' ? body.enabled : current.enabled;
+      const overlapError = await rejectHaOverlap(cfg, nextSettings, willBeEnabled);
+      if (overlapError) return sendJson(res, 409, { error: overlapError });
+    }
+
     const wasEnabled = getFeedConfig(feedId, { intervalSeconds: plugin.defaultIntervalSeconds }).enabled;
     updateConfig((cfg) => {
       const feedCfg = getFeedConfig(feedId, { intervalSeconds: plugin.defaultIntervalSeconds });
@@ -293,8 +498,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    // Nexus a82205d6: listen() had no 'error' handler, so a bind failure
+    // (e.g. EADDRINUSE from a port collision) never rejected this promise —
+    // it just left start()'s caller awaiting forever, which is what turned
+    // an ordinary port clash into a multi-minute CI hang instead of a fast,
+    // legible failure.
+    server.once('error', reject);
     server.listen(port, '127.0.0.1', async () => {
+      server.off('error', reject);
       // Nexus 831d8e1a: before the scheduler's first tick, so a restart
       // doesn't let a disabled-feed or pre-cardOwner orphan sit on the
       // badge for a whole poll cycle (or forever, for a disabled feed).
@@ -309,6 +521,13 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
 
 export function stop() {
   runtime.stop();
+  // closeAllConnections() first: an idle keep-alive socket from a fetch()
+  // caller otherwise leaves close()'s callback waiting on that connection
+  // to end on its own, which can take seconds to minutes depending on the
+  // client's keep-alive timeout (observed hanging CI's node --test well
+  // past any sane per-test budget, Nexus a82205d6 PR #19).
+  server.closeAllConnections();
+  actionServer?.closeAllConnections();
   return Promise.all([
     new Promise((resolve) => server.close(resolve)),
     actionServer ? new Promise((resolve) => actionServer.close(resolve)) : Promise.resolve(),

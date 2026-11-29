@@ -27,16 +27,48 @@ fs.writeFileSync(
 );
 
 const { start, stop } = await import('../src/server.mjs');
+const { updateConfig } = await import('../src/config-store.mjs');
+
+// Every test below shares this file's one scratch config (set once, above)
+// rather than getting its own — so without this, the NEXT test's start()
+// calls reconcileOrphans(), which calls getCards() against whatever
+// cfg.badge.host/port THIS test's pairing left behind, pointing at a fake
+// badge server that this test's own cleanup just closed. getCards() is
+// timeout-bounded (badge-client.mjs, 5s), so it was never a true hang, but
+// ~20 tests each eating up to 5 real seconds on a dead port is what was
+// blowing well past CI's actual budget for this file (observed: 30+ min on
+// GH's ubuntu-latest runner, Nexus a82205d6 PR #19). Clearing the pairing
+// here means the next test's reconcileOrphans() sees cfg.badge.host unset
+// and returns immediately instead of waiting out that timeout.
+async function teardown(badge) {
+  await stop();
+  // closeAllConnections(): badge-client.mjs's own keep-alive socket to
+  // this fake badge otherwise holds close()'s callback open the same way
+  // fixed in src/server.mjs's stop() above.
+  badge.server.closeAllConnections();
+  await new Promise((resolve) => badge.server.close(resolve));
+  updateConfig((cfg) => { cfg.badge = { host: null, port: null, paired: false }; });
+}
 
 // validCode/deviceToken mirror what a real badge's AuthToken does (Nexus
 // 2f45b023): a short-lived pairing code exchanged over POST /pair for the
 // real, long-lived device token that gates POST /cards.
-function fakeBadge({ validCode = '654321', deviceToken = 'test-token-123', haEntities = null } = {}) {
+function fakeBadge({ validCode = '654321', deviceToken = 'test-token-123', haEntities = null, seedCards = [] } = {}) {
   const received = [];
+  // Mirrors the real firmware's CardStore upsert-by-id / explicit
+  // {remove:true} contract (QACode_27 docs/CardSchema.md) closely enough
+  // for GET /api/cards and the reorder/remove/add routes to see real,
+  // live state after a push — not just whatever was seeded once.
+  const live = new Map(seedCards.map((c) => [c.id, c]));
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/ha-status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ entities: (haEntities || []).map((id) => ({ id })) }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/cards') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([...live.values()]));
       return;
     }
     if (req.method === 'POST' && req.url === '/cards') {
@@ -44,7 +76,12 @@ function fakeBadge({ validCode = '654321', deviceToken = 'test-token-123', haEnt
       let body = '';
       req.on('data', (c) => { body += c; });
       req.on('end', () => {
-        received.push({ token, cards: JSON.parse(body || '[]') });
+        const cards = JSON.parse(body || '[]');
+        received.push({ token, cards });
+        for (const c of cards) {
+          if (c && c.remove) live.delete(c.id);
+          else if (c && c.id) live.set(c.id, { ...live.get(c.id), ...c });
+        }
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end('ok');
       });
@@ -77,10 +114,7 @@ test('pair -> enable openclaw feed -> test -> badge receives a real POST /cards'
 
   const hostPort = 41731;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
 
   const base = `http://127.0.0.1:${hostPort}`;
 
@@ -137,10 +171,7 @@ test('a wrong pairing code fails pairing cleanly and never stores a token', asyn
   const hostPort = 41732;
   await start(hostPort);
   const base = `http://127.0.0.1:${hostPort}`;
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
 
   const res = await fetch(`${base}/api/badge/pair`, {
     method: 'POST',
@@ -163,10 +194,7 @@ test('disabling a feed evicts its cards from the badge via the real /api/feeds/:
 
   const hostPort = 41734;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -206,10 +234,7 @@ test('GET /api/state reports haOverlap when the host HA plugin and the firmware 
 
   const hostPort = 41735;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -238,10 +263,7 @@ test('GET /api/state reports no haOverlap when the host HA plugin entity is not 
 
   const hostPort = 41736;
   await start(hostPort);
-  t.after(async () => {
-    await stop();
-    await new Promise((resolve) => badge.server.close(resolve));
-  });
+  t.after(() => teardown(badge));
   const base = `http://127.0.0.1:${hostPort}`;
 
   await fetch(`${base}/api/badge/pair`, {
@@ -285,4 +307,338 @@ test('display order is a real, persisted per-feed setting — this is what the c
   // reproduces the swapped order, not the original plugin registration order.
   const sorted = [...state2.feeds].sort((a, b) => a.config.order - b.config.order).map((f) => f.id);
   assert.deepEqual(sorted, reordered);
+});
+
+// Nexus a82205d6: the app's own Cards list is read straight off the
+// badge's GET /cards (ground truth) rather than re-derived from this
+// host's config, so a badge-direct card (the firmware's own /ha-config
+// watch, owned by no plugin) shows up too — read-only, clearly not this
+// app's to manage.
+test('GET /api/cards returns console order, enriched with ownerId, and marks a badge-direct card read-only', async (t) => {
+  const badge = fakeBadge({ seedCards: [{ id: 'scene.office_accent_lights', title: 'Accent', type: 'button', order: 0 }] });
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41737;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  await fetch(`${base}/api/feeds/openclaw`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, intervalSeconds: 3600 }),
+  });
+  await fetch(`${base}/api/feeds/openclaw/test`, { method: 'POST' });
+
+  // openclaw pushes two cards (openclaw-activity + openclaw-24h) plus the
+  // one badge-direct card seeded above — not asserting an exact total since
+  // this file's shared runtime singleton can carry other feeds' cards over
+  // from earlier tests in the same run (see this file's header comment).
+  const { cards } = await fetch(`${base}/api/cards`).then((r) => r.json());
+  assert.ok(cards.length >= 3, `expected at least 3 cards, got ${cards.length}`);
+
+  const managed = cards.find((c) => c.id === 'openclaw-activity');
+  assert.equal(managed.ownerId, 'openclaw');
+  assert.equal(managed.ownerLabel, 'OpenClaw activity');
+  assert.equal(managed.removable, true);
+  assert.equal(managed.removeScope, 'feed'); // openclaw has no removeCardValue — one card, remove = disable
+
+  const unmanaged = cards.find((c) => c.id === 'scene.office_accent_lights');
+  assert.equal(unmanaged.ownerId, null);
+  assert.equal(unmanaged.removable, false);
+  assert.equal(unmanaged.removeScope, null);
+});
+
+test('POST /api/cards/reorder persists and pushes a new order for managed cards, ignoring a badge-direct id in the same call', async (t) => {
+  const badge = fakeBadge({ seedCards: [{ id: 'scene.office_accent_lights', title: 'Accent', type: 'button', order: 0 }] });
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41738;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  await fetch(`${base}/api/feeds/openclaw`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, intervalSeconds: 3600 }),
+  });
+  await fetch(`${base}/api/feeds/openclaw/test`, { method: 'POST' });
+
+  const reorderRes = await fetch(`${base}/api/cards/reorder`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ moves: [{ id: 'openclaw-activity', order: 7 }, { id: 'scene.office_accent_lights', order: 0 }] }),
+  });
+  assert.equal(reorderRes.status, 200);
+  const reorderBody = await reorderRes.json();
+  assert.equal(reorderBody.moved, 1, 'the badge-direct id is dropped, only the managed one counts');
+
+  // handleMove()'s refresh poll is fire-and-forget, and this file's shared
+  // runtime singleton may still have an unrelated leftover poll for this
+  // same feed in flight from an earlier test's reschedule() (see header
+  // comment) — poll for the order to settle rather than racing a fixed
+  // sleep against however many pushes land.
+  const deadline = Date.now() + 2000;
+  let order;
+  while (Date.now() < deadline) {
+    const { cards } = await fetch(`${base}/api/cards`).then((r) => r.json());
+    order = cards.find((c) => c.id === 'openclaw-activity')?.order;
+    if (order === 7) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(order, 7);
+});
+
+test('POST /api/cards/:id/remove disables a single-instance feed (order=feed scope) and the card is gone from the badge', async (t) => {
+  const badge = fakeBadge();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41739;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  await fetch(`${base}/api/feeds/openclaw`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, intervalSeconds: 3600 }),
+  });
+  await fetch(`${base}/api/feeds/openclaw/test`, { method: 'POST' });
+  assert.ok((await fetch(`${base}/api/cards`).then((r) => r.json())).cards.some((c) => c.id === 'openclaw-activity'));
+
+  const removeRes = await fetch(`${base}/api/cards/openclaw-activity/remove`, { method: 'POST' });
+  assert.equal(removeRes.status, 200);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  assert.equal(state.feeds.find((f) => f.id === 'openclaw').config.enabled, false);
+  const { cards } = await fetch(`${base}/api/cards`).then((r) => r.json());
+  assert.ok(!cards.some((c) => c.id === 'openclaw-activity'));
+});
+
+test('POST /api/cards/:id/remove on a multi-instance feed (stocks) drops just that symbol, feed stays enabled', async (t) => {
+  const badge = fakeBadge();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41740;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  await fetch(`${base}/api/feeds/stocks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, settings: { symbols: 'AAPL,MSFT' } }),
+  });
+  await fetch(`${base}/api/feeds/stocks/test`, { method: 'POST' });
+
+  const removeRes = await fetch(`${base}/api/cards/stocks-aapl/remove`, { method: 'POST' });
+  assert.equal(removeRes.status, 200);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  const stocksFeed = state.feeds.find((f) => f.id === 'stocks');
+  assert.equal(stocksFeed.config.enabled, true, 'feed stays on — only one symbol was removed');
+  assert.equal(stocksFeed.config.settings.symbols, 'MSFT');
+});
+
+test('POST /api/cards/:id/remove on a badge-direct id is rejected with a clear message, not silently accepted', async (t) => {
+  const badge = fakeBadge({ seedCards: [{ id: 'scene.office_accent_lights', title: 'Accent', type: 'button', order: 0 }] });
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41741;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+
+  const res = await fetch(`${base}/api/cards/scene.office_accent_lights/remove`, { method: 'POST' });
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.match(body.error, /badge's own Home Assistant connection/);
+});
+
+test('POST /api/cards/add enables a not-yet-enabled single-instance feed with the submitted settings', async (t) => {
+  const badge = fakeBadge();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41742;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+
+  const addRes = await fetch(`${base}/api/cards/add`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'sports', settings: { team: 'KC', sport: 'football/nfl' } }),
+  });
+  assert.equal(addRes.status, 200);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  const sportsFeed = state.feeds.find((f) => f.id === 'sports');
+  assert.equal(sportsFeed.config.enabled, true);
+  assert.equal(sportsFeed.config.settings.team, 'KC');
+});
+
+test('POST /api/cards/add routes to addCardValue for an already-enabled multi-instance feed (stocks)', async (t) => {
+  const badge = fakeBadge();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41743;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  await fetch(`${base}/api/feeds/stocks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, settings: { symbols: 'AAPL' } }),
+  });
+
+  const addRes = await fetch(`${base}/api/cards/add`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', value: 'msft' }),
+  });
+  assert.equal(addRes.status, 200);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  assert.equal(state.feeds.find((f) => f.id === 'stocks').config.settings.symbols, 'AAPL,MSFT');
+});
+
+test('POST /api/cards/add rejects a second instance of an already-enabled single-instance feed', async (t) => {
+  const badge = fakeBadge();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41744;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  await fetch(`${base}/api/feeds/weather`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: true }) });
+
+  const addRes = await fetch(`${base}/api/cards/add`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'weather', settings: {} }),
+  });
+  assert.equal(addRes.status, 400);
+  const body = await addRes.json();
+  assert.match(body.error, /already on your console/);
+});
+
+// Nexus a82205d6: the actual root cause the ticket traced "Bookshelf x3 /
+// office temp x2" to — turn the passive haOverlap warning into a save-time
+// block so a NEW double-watch can't be created from this app's own form.
+test('saving the homeassistant feed is rejected when its entity already matches the badge\'s own /ha-config watch', async (t) => {
+  const badge = fakeBadge({ haEntities: ['light.officebookshelf'] });
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41745;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+
+  const res = await fetch(`${base}/api/feeds/homeassistant`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, settings: { actionEntityId: 'light.officebookshelf', baseUrl: 'http://ha.local:8123', actionService: 'light.toggle' } }),
+  });
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.match(body.error, /already watched directly by the badge/);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  assert.equal(state.feeds.find((f) => f.id === 'homeassistant').config.enabled, false, 'the rejected save must not have gone through');
+});
+
+// Codex review on PR #19: /api/cards/add enables the homeassistant feed
+// through its own branch, which skipped the overlap check above entirely —
+// the add-card picker could still create the exact double-watch this fix
+// is meant to prevent. Same fixture, same assertion, through the other door.
+test('POST /api/cards/add is rejected when the homeassistant entity already matches the badge\'s own /ha-config watch', async (t) => {
+  const badge = fakeBadge({ haEntities: ['light.officebookshelf'] });
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41746;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+
+  const res = await fetch(`${base}/api/cards/add`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pluginId: 'homeassistant',
+      settings: { actionEntityId: 'light.officebookshelf', baseUrl: 'http://ha.local:8123', actionService: 'light.toggle' },
+    }),
+  });
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.match(body.error, /already watched directly by the badge/);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  assert.equal(state.feeds.find((f) => f.id === 'homeassistant').config.enabled, false, 'the rejected add must not have gone through');
 });

@@ -178,8 +178,14 @@ export function createActionServer(runtime) {
 
 export function start(runtime, port = Number(process.env.BADGE_CONSOLE_ACTION_PORT || 4174)) {
   const server = createActionServer(runtime);
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    // Nexus a82205d6: same missing-error-handler gap as server.mjs's own
+    // start() — a bind failure here used to hang this promise forever
+    // instead of rejecting, turning a port collision into a silent
+    // multi-minute stall.
+    server.once('error', reject);
     server.listen(port, '0.0.0.0', () => {
+      server.off('error', reject);
       log.info(`badge-console-host: action listener at http://0.0.0.0:${port} (for badge button taps)`);
       resolve(server);
     });

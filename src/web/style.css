@@ -30,3 +30,14 @@ button { padding: 0.4rem 0.8rem; cursor: pointer; }
 .pill.warn { background: #9a67001a; color: #9a6700; }
 .pill.off { background: #8882; color: #666; }
 code { background: #8882; padding: 0.1rem 0.3rem; border-radius: 4px; }
+
+.card-row { display: flex; align-items: center; gap: 0.75rem; border-top: 1px solid #8883; padding: 0.5rem 0; }
+.card-row:first-child { border-top: none; }
+.card-row .card-info { flex: 1; min-width: 0; }
+.card-row .card-title { font-weight: 600; }
+.card-row .card-sub { font-size: 0.8rem; color: #666; }
+.card-row.unmanaged { opacity: 0.75; }
+.pill.owner { background: #0969da1a; color: #0969da; }
+.add-card-picker { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
+.add-card-picker button.selected { outline: 2px solid currentColor; }
+#add-card-form { border-top: 1px solid #8883; margin-top: 0.75rem; padding-top: 0.75rem; }

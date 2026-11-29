@@ -22,7 +22,17 @@ setScratchHome(scratch);
 // and node's test runner runs separate test files in parallel processes,
 // so without this we'd race it for the same port. ACTION_PORT must be set
 // before server.mjs is imported, since it's read once at module load.
-process.env.BADGE_CONSOLE_ACTION_PORT = '41739';
+//
+// Nexus a82205d6: the '41739' this used to be set to, and this file's own
+// hostPort constants (which used to be 41741-41748), collided head-on with
+// server-e2e.test.mjs's own hostPort sequence (41731-41746) — both files
+// independently picked "a port near 4173x" assuming they'd never run at
+// the same time, which node's test runner doesn't guarantee. That's what
+// was actually producing ubuntu-latest's ERR_SERVER_ALREADY_LISTEN
+// cascade (two processes racing bind() on the same port number), not
+// ordinary CI timing variance — raising --test-timeout in ci.yml never
+// could have fixed it. Moved this file onto its own disjoint 4818x block.
+process.env.BADGE_CONSOLE_ACTION_PORT = '48174';
 // Keep the post-update version-confirmation loop fast in tests.
 process.env.BADGE_OTA_VERIFY_TIMEOUT_MS = '1500';
 process.env.BADGE_OTA_VERIFY_POLL_MS = '100';
@@ -108,6 +118,7 @@ async function pairedHost(t, badgeOpts, hostPort) {
   await start(hostPort);
   t.after(async () => {
     await stop();
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
   });
 
@@ -122,7 +133,7 @@ async function pairedHost(t, badgeOpts, hostPort) {
 }
 
 test('ota-status/ota-check/ota-update are 409 before the badge is paired', async (t) => {
-  const hostPort = 41741;
+  const hostPort = 48180;
   await start(hostPort);
   t.after(() => stop());
   const base = `http://127.0.0.1:${hostPort}`;
@@ -134,7 +145,7 @@ test('ota-status/ota-check/ota-update are 409 before the badge is paired', async
 });
 
 test('ota-status reports the badge\'s current version and no update by default', async (t) => {
-  const { base } = await pairedHost(t, {}, 41742);
+  const { base } = await pairedHost(t, {}, 48181);
   const res = await fetch(`${base}/api/badge/ota-status`);
   assert.equal(res.status, 200);
   const body = await res.json();
@@ -143,7 +154,7 @@ test('ota-status reports the badge\'s current version and no update by default',
 });
 
 test('ota-check then ota-status shows the newer version, token carried through', async (t) => {
-  const { badge, base } = await pairedHost(t, {}, 41743);
+  const { badge, base } = await pairedHost(t, {}, 48182);
 
   const checkRes = await fetch(`${base}/api/badge/ota-check`, { method: 'POST' });
   assert.equal(checkRes.status, 200);
@@ -157,7 +168,7 @@ test('ota-check then ota-status shows the newer version, token carried through',
 });
 
 test('ota-update with nothing available comes back as a clean error, not a crash', async (t) => {
-  const { base } = await pairedHost(t, {}, 41744);
+  const { base } = await pairedHost(t, {}, 48183);
   const res = await fetch(`${base}/api/badge/ota-update`, { method: 'POST' });
   assert.equal(res.status, 502);
   const body = await res.json();
@@ -166,7 +177,7 @@ test('ota-update with nothing available comes back as a clean error, not a crash
 });
 
 test('ota-update whose badge restarts mid-response and comes back on the new version reports ok + verified', async (t) => {
-  const { base } = await pairedHost(t, { simulateRestartOnUpdate: true }, 41745);
+  const { base } = await pairedHost(t, { simulateRestartOnUpdate: true }, 48184);
 
   await fetch(`${base}/api/badge/ota-check`, { method: 'POST' }); // make an update available first
 
@@ -181,7 +192,7 @@ test('ota-update whose badge restarts mid-response and comes back on the new ver
 });
 
 test('ota-update whose badge drops the connection but comes back on the OLD version is a 502, not success (Nexus 4e6cc6f3)', async (t) => {
-  const { base } = await pairedHost(t, { simulateRestartOnUpdate: true, restartLandsNewVersion: false }, 41746);
+  const { base } = await pairedHost(t, { simulateRestartOnUpdate: true, restartLandsNewVersion: false }, 48185);
   await fetch(`${base}/api/badge/ota-check`, { method: 'POST' });
   const res = await fetch(`${base}/api/badge/ota-update`, { method: 'POST' });
   assert.equal(res.status, 502);
@@ -191,7 +202,7 @@ test('ota-update whose badge drops the connection but comes back on the OLD vers
 });
 
 test('ota-update whose badge never comes back is a 502 "could not confirm", not success', async (t) => {
-  const { badge, base } = await pairedHost(t, { simulateRestartOnUpdate: true }, 41747);
+  const { badge, base } = await pairedHost(t, { simulateRestartOnUpdate: true }, 48186);
   await fetch(`${base}/api/badge/ota-check`, { method: 'POST' });
   // Take the badge off the network the moment /ota-update arrives.
   badge.server.prependListener('request', (req) => {
@@ -206,7 +217,7 @@ test('ota-update whose badge never comes back is a 502 "could not confirm", not 
 });
 
 test('ota-update that answers 2xx is still version-confirmed before success', async (t) => {
-  const { base } = await pairedHost(t, { respondOkOnUpdate: true }, 41748);
+  const { base } = await pairedHost(t, { respondOkOnUpdate: true }, 48187);
   await fetch(`${base}/api/badge/ota-check`, { method: 'POST' });
   const res = await fetch(`${base}/api/badge/ota-update`, { method: 'POST' });
   assert.equal(res.status, 200);

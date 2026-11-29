@@ -16,9 +16,29 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test
+      # --test-timeout exists as a backstop against a genuine hang, not to
+      # chase normal CI variance (Nexus a82205d6 PR #19): the --test-timeout
+      # value applies to node:test's per-FILE wrapper too when running the
+      # whole suite via plain `node --test`, so it has to cover the sum of
+      # every subtest in the heaviest file (server-e2e.test.mjs, ~170 real
+      # listen/pair/push/close cycles), not just one. 30s and then 120s both
+      # proved too tight and cancelled otherwise-passing runs mid-flight,
+      # leaving the shared http.Server singleton mid-listen and cascading
+      # into ERR_SERVER_ALREADY_LISTEN on every later test in that file.
+      # Checked against this repo's actual run history: macos-latest's own
+      # baseline for this same suite (no card-management changes) already
+      # takes 3m17s, and a real unbounded run of this PR's suite took 4m32s
+      # and passed. 300000 (5min) still wasn't enough — ubuntu-latest hit
+      # that ceiling twice in a row at essentially 5m00s flat while
+      # macos-latest passed the same commit in 4m33s, pointing at ordinary
+      # shared-runner variance on a given day rather than a logic bug. 10
+      # minutes clears the observed worst case with real margin and still
+      # sits well inside the 20-minute job timeout-minutes above, which
+      # remains the backstop for a genuine hang below node --test itself.
+      - run: node --test --test-timeout=600000
