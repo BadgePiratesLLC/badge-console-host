@@ -69,7 +69,14 @@ export async function poll(ctx) {
     cards: [
       {
         id: 'openai-spend',
-        title: 'OpenAI',
+        // Nexus 5d594c75 (Kevin's hardware photo): this and openai-tokens
+        // both said plain "OpenAI" — same icon, same color, two tiles a
+        // buyer can't tell apart at a glance. CardApp.cpp's sim selfcheck
+        // confirms "OPENAI $"/"OPENAI TOKENS" both render in full at this
+        // grid's 96px tile width (renderedWidth 69/85 <= 96), so spelling
+        // the metric out in the title is safe here, unlike the cbadc3da-era
+        // 3x2 grid these titles used to ellipsize on.
+        title: 'OpenAI $',
         value: spendUsd.toFixed(2),
         unit: '$',
         subtitle: 'spend today',
@@ -82,13 +89,7 @@ export async function poll(ctx) {
       },
       {
         id: 'openai-tokens',
-        // Nexus cbadc3da: 'OpenAI tokens' (-> "OPENAI TOKENS" once the
-        // badge uppercases it) doesn't fit a 3-col grid tile's title at
-        // either font size CardApp.cpp's fitTitleText() tries, so it was
-        // ellipsizing to "OPENAI TOKE...". Same icon+color as the spend
-        // card right next to it already says "OpenAI"; the unit suffix
-        // carries "tokens" instead of the title needing to spell it out.
-        title: 'OpenAI',
+        title: 'OpenAI Tokens',
         value: totalTokens,
         unit: ' tok',
         subtitle: 'today',

@@ -107,7 +107,13 @@ export async function poll(ctx) {
         subtitle: p.textDescription || '',
         state: 'neutral',
         icon,
-        color: '#1BA8C7',
+        // Nexus 5d594c75 (Kevin's hardware photo): the badge always draws
+        // tile title/value text in LCD_INK (near-white, Menu.h's house
+        // rule — no card-specific text color exists to darken instead), so
+        // the fix has to be the tile fill. #1BA8C7 vs that white text was
+        // ~2.4:1, well under WCAG AA's 4.5:1 floor for small text. Same
+        // hue/saturation, darkened (HSV value 0.78 -> 0.32) to ~8.7:1.
+        color: '#0B4752',
         order: 0,
         updatedAt: now,
         ttlSeconds: 1800,
