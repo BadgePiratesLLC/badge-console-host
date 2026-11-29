@@ -32,6 +32,13 @@ async function post(server, { headers = {}, body, path = '/action' } = {}) {
     });
     return { status: res.status, body: await res.json() };
   } finally {
+    // closeAllConnections(): fetch()'s keep-alive socket otherwise holds
+    // close()'s callback until the client's own idle timeout, which is
+    // what was turning this file's ~15 near-instant requests into several
+    // real minutes end to end (observed on CI's node 22 runners, not
+    // locally — Nexus a82205d6 PR #19 root cause for the 120s test-level
+    // timeout on action-server.test.mjs).
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
 }

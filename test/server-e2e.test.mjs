@@ -42,6 +42,10 @@ const { updateConfig } = await import('../src/config-store.mjs');
 // and returns immediately instead of waiting out that timeout.
 async function teardown(badge) {
   await stop();
+  // closeAllConnections(): badge-client.mjs's own keep-alive socket to
+  // this fake badge otherwise holds close()'s callback open the same way
+  // fixed in src/server.mjs's stop() above.
+  badge.server.closeAllConnections();
   await new Promise((resolve) => badge.server.close(resolve));
   updateConfig((cfg) => { cfg.badge = { host: null, port: null, paired: false }; });
 }

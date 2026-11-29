@@ -514,6 +514,13 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
 
 export function stop() {
   runtime.stop();
+  // closeAllConnections() first: an idle keep-alive socket from a fetch()
+  // caller otherwise leaves close()'s callback waiting on that connection
+  // to end on its own, which can take seconds to minutes depending on the
+  // client's keep-alive timeout (observed hanging CI's node --test well
+  // past any sane per-test budget, Nexus a82205d6 PR #19).
+  server.closeAllConnections();
+  actionServer?.closeAllConnections();
   return Promise.all([
     new Promise((resolve) => server.close(resolve)),
     actionServer ? new Promise((resolve) => actionServer.close(resolve)) : Promise.resolve(),

@@ -108,6 +108,7 @@ async function pairedHost(t, badgeOpts, hostPort) {
   await start(hostPort);
   t.after(async () => {
     await stop();
+    badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
   });
 
