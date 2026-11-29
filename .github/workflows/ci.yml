@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,8 +24,12 @@ jobs:
           node-version: '22'
       # --test-timeout: a hung test used to burn the full default 6h job
       # timeout with zero signal (Nexus a82205d6 PR #19 — ubuntu-latest
-      # specifically ran silent for 30+ min with no failing assertion).
-      # Bounded here, plus the job-level timeout-minutes above as a backstop
-      # in case the hang is below node --test itself (e.g. a child process
-      # node --test's own timeout can't reach).
-      - run: node --test --test-timeout=30000
+      # specifically ran silent for 30+ min with no failing assertion). 2
+      # minutes is generous — this suite's real I/O (badge-client.mjs,
+      # credential-store.mjs) already bounds itself to single-digit seconds
+      # per call — but 30s proved too tight on a loaded ubuntu-latest
+      # runner and its own cancellation corrupted shared server state
+      # (ERR_SERVER_ALREADY_LISTEN cascading into later tests in the same
+      # file). The job-level timeout-minutes above is the backstop for a
+      # hang below node --test itself.
+      - run: node --test --test-timeout=120000
