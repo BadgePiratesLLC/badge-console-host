@@ -498,8 +498,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    // Nexus a82205d6: listen() had no 'error' handler, so a bind failure
+    // (e.g. EADDRINUSE from a port collision) never rejected this promise —
+    // it just left start()'s caller awaiting forever, which is what turned
+    // an ordinary port clash into a multi-minute CI hang instead of a fast,
+    // legible failure.
+    server.once('error', reject);
     server.listen(port, '127.0.0.1', async () => {
+      server.off('error', reject);
       // Nexus 831d8e1a: before the scheduler's first tick, so a restart
       // doesn't let a disabled-feed or pre-cardOwner orphan sit on the
       // badge for a whole poll cycle (or forever, for a disabled feed).
