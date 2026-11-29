@@ -16,9 +16,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test
+      # --test-timeout: a hung test used to burn the full default 6h job
+      # timeout with zero signal (Nexus a82205d6 PR #19 — ubuntu-latest
+      # specifically ran silent for 30+ min with no failing assertion).
+      # Bounded here, plus the job-level timeout-minutes above as a backstop
+      # in case the hang is below node --test itself (e.g. a child process
+      # node --test's own timeout can't reach).
+      - run: node --test --test-timeout=30000
