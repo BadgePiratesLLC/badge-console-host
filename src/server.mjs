@@ -110,6 +110,29 @@ async function findHaOverlap(cfg) {
   }
 }
 
+// Nexus a82205d6 Codex review: the homeassistant feed can be turned on
+// from two save paths now — the Feeds page's POST /api/feeds/homeassistant
+// and the Cards page's POST /api/cards/add — and only the first one ran
+// this check, so the add-card picker could still create the exact
+// badge/host double-watch this ticket is meant to stop. Both call sites
+// share this instead of each carrying their own copy.
+async function rejectHaOverlap(cfg, nextSettings, willBeEnabled) {
+  if (!cfg.badge.paired || !cfg.badge.host || !willBeEnabled) return null;
+  const candidateEntities = [nextSettings.stateEntityId, nextSettings.actionEntityId].filter(Boolean);
+  if (candidateEntities.length === 0) return null;
+  try {
+    const status = await getHaStatus(cfg.badge.host, cfg.badge.port);
+    const firmwareEntities = new Set((status.entities || []).map((e) => e.id));
+    const clash = candidateEntities.find((id) => firmwareEntities.has(id));
+    if (clash) {
+      return `"${clash}" is already watched directly by the badge's own Home Assistant connection — using it here would create a duplicate card. Pick a different entity, or remove it from the badge's own HA setup first.`;
+    }
+  } catch {
+    // unreachable / older firmware without /ha-status — fall through
+  }
+  return null;
+}
+
 async function handleApi(req, res, pathname) {
   // --- Plugins / feeds ---
   if (pathname === '/api/state' && req.method === 'GET') {
@@ -260,6 +283,12 @@ async function handleApi(req, res, pathname) {
     const feedCfg = getFeedConfig(pluginId, { intervalSeconds: plugin.defaultIntervalSeconds });
 
     if (!feedCfg.enabled) {
+      if (pluginId === 'homeassistant') {
+        const cfg = loadConfig();
+        const nextSettings = { ...feedCfg.settings, ...(settings && typeof settings === 'object' ? settings : {}) };
+        const overlapError = await rejectHaOverlap(cfg, nextSettings, true);
+        if (overlapError) return sendJson(res, 409, { error: overlapError });
+      }
       updateConfig((cfg) => {
         const fc = getFeedConfig(pluginId, { intervalSeconds: plugin.defaultIntervalSeconds });
         fc.enabled = true;
@@ -316,26 +345,11 @@ async function handleApi(req, res, pathname) {
     // the badge is unreachable or on older firmware without /ha-status.
     if (feedId === 'homeassistant' && (body.enabled || body.settings)) {
       const cfg = loadConfig();
-      if (cfg.badge.paired && cfg.badge.host) {
-        const current = getFeedConfig('homeassistant', { intervalSeconds: plugin.defaultIntervalSeconds });
-        const nextSettings = { ...current.settings, ...(body.settings || {}) };
-        const willBeEnabled = typeof body.enabled === 'boolean' ? body.enabled : current.enabled;
-        const candidateEntities = [nextSettings.stateEntityId, nextSettings.actionEntityId].filter(Boolean);
-        if (willBeEnabled && candidateEntities.length > 0) {
-          try {
-            const status = await getHaStatus(cfg.badge.host, cfg.badge.port);
-            const firmwareEntities = new Set((status.entities || []).map((e) => e.id));
-            const clash = candidateEntities.find((id) => firmwareEntities.has(id));
-            if (clash) {
-              return sendJson(res, 409, {
-                error: `"${clash}" is already watched directly by the badge's own Home Assistant connection — using it here would create a duplicate card. Pick a different entity, or remove it from the badge's own HA setup first.`,
-              });
-            }
-          } catch {
-            // unreachable / older firmware without /ha-status — fall through
-          }
-        }
-      }
+      const current = getFeedConfig('homeassistant', { intervalSeconds: plugin.defaultIntervalSeconds });
+      const nextSettings = { ...current.settings, ...(body.settings || {}) };
+      const willBeEnabled = typeof body.enabled === 'boolean' ? body.enabled : current.enabled;
+      const overlapError = await rejectHaOverlap(cfg, nextSettings, willBeEnabled);
+      if (overlapError) return sendJson(res, 409, { error: overlapError });
     }
 
     const wasEnabled = getFeedConfig(feedId, { intervalSeconds: plugin.defaultIntervalSeconds }).enabled;

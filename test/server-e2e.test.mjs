@@ -626,3 +626,42 @@ test('saving the homeassistant feed is rejected when its entity already matches 
   const state = await fetch(`${base}/api/state`).then((r) => r.json());
   assert.equal(state.feeds.find((f) => f.id === 'homeassistant').config.enabled, false, 'the rejected save must not have gone through');
 });
+
+// Codex review on PR #19: /api/cards/add enables the homeassistant feed
+// through its own branch, which skipped the overlap check above entirely —
+// the add-card picker could still create the exact double-watch this fix
+// is meant to prevent. Same fixture, same assertion, through the other door.
+test('POST /api/cards/add is rejected when the homeassistant entity already matches the badge\'s own /ha-config watch', async (t) => {
+  const badge = fakeBadge({ haEntities: ['light.officebookshelf'] });
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41746;
+  await start(hostPort);
+  t.after(async () => {
+    await stop();
+    await new Promise((resolve) => badge.server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+
+  const res = await fetch(`${base}/api/cards/add`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pluginId: 'homeassistant',
+      settings: { actionEntityId: 'light.officebookshelf', baseUrl: 'http://ha.local:8123', actionService: 'light.toggle' },
+    }),
+  });
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.match(body.error, /already watched directly by the badge/);
+
+  const state = await fetch(`${base}/api/state`).then((r) => r.json());
+  assert.equal(state.feeds.find((f) => f.id === 'homeassistant').config.enabled, false, 'the rejected add must not have gone through');
+});

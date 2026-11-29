@@ -69,24 +69,21 @@ function renderCards(cards) {
   const container = document.getElementById('cards-list');
   container.innerHTML = '';
 
-  const managed = cards.filter((c) => c.reorderable);
-  const unmanaged = cards.filter((c) => !c.reorderable);
-
-  if (managed.length === 0 && unmanaged.length === 0) {
+  if (cards.length === 0) {
     container.innerHTML = '<p class="status-line">No cards yet — use "+ Add a card" below.</p>';
     return;
   }
 
-  managed.forEach((card, i) => container.appendChild(renderCardRow(card, managed, i)));
-
-  if (unmanaged.length > 0) {
-    const hr = document.createElement('p');
-    hr.className = 'status-line';
-    hr.style.marginTop = '0.75rem';
-    hr.textContent = 'Managed directly by the badge\'s own Home Assistant connection — not editable from this app:';
-    container.appendChild(hr);
-    unmanaged.forEach((card) => container.appendChild(renderCardRow(card, unmanaged, 0)));
-  }
+  // Nexus a82205d6 Codex review: render in the badge's own order instead
+  // of splitting into "managed" then "unmanaged" groups — grouping moved
+  // a badge-direct card that sits in the middle of the console's order to
+  // the bottom of this list, which broke AC5 ("what's shown matches the
+  // list, in that order"). Each row's own 'unmanaged' class still marks
+  // badge-direct cards read-only in place (see renderCardRow below).
+  const managed = cards.filter((c) => c.reorderable);
+  cards.forEach((card) => {
+    container.appendChild(renderCardRow(card, managed, managed.indexOf(card)));
+  });
 }
 
 async function moveCard(sortedCards, id, direction) {
@@ -119,14 +116,28 @@ function renderCardRow(card, sortedCards, index) {
     div.appendChild(btns);
   }
 
+  // Nexus a82205d6 Codex review (P1): card title/subtitle/value can come
+  // straight from a badge-direct HA entity's friendly_name/state, which
+  // is attacker-controllable — textContent, never innerHTML, for any of it.
   const info = document.createElement('div');
   info.className = 'card-info';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'card-title';
+  titleEl.textContent = card.title;
+  info.appendChild(titleEl);
+
+  const pillEl = document.createElement('span');
+  pillEl.className = card.ownerLabel ? 'pill owner' : 'pill';
+  pillEl.textContent = card.ownerLabel || 'badge-direct';
+  info.appendChild(pillEl);
+
   const subBits = [card.subtitle, card.value !== undefined && card.value !== '' ? `${card.value}${card.unit || ''}` : null].filter(Boolean);
-  info.innerHTML = `
-    <span class="card-title">${card.title}</span>
-    ${card.ownerLabel ? `<span class="pill owner">${card.ownerLabel}</span>` : '<span class="pill">badge-direct</span>'}
-    <div class="card-sub">${subBits.join(' · ')}</div>
-  `;
+  const subEl = document.createElement('div');
+  subEl.className = 'card-sub';
+  subEl.textContent = subBits.join(' · ');
+  info.appendChild(subEl);
+
   div.appendChild(info);
 
   if (card.removable) {
