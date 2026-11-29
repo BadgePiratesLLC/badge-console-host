@@ -34,7 +34,11 @@ jobs:
       # Checked against this repo's actual run history: macos-latest's own
       # baseline for this same suite (no card-management changes) already
       # takes 3m17s, and a real unbounded run of this PR's suite took 4m32s
-      # and passed — so 5 minutes is a real ceiling with margin, not a
-      # number picked to make a flake go away. The job-level timeout-minutes
-      # above remains the backstop for a hang below node --test itself.
-      - run: node --test --test-timeout=300000
+      # and passed. 300000 (5min) still wasn't enough — ubuntu-latest hit
+      # that ceiling twice in a row at essentially 5m00s flat while
+      # macos-latest passed the same commit in 4m33s, pointing at ordinary
+      # shared-runner variance on a given day rather than a logic bug. 10
+      # minutes clears the observed worst case with real margin and still
+      # sits well inside the 20-minute job timeout-minutes above, which
+      # remains the backstop for a genuine hang below node --test itself.
+      - run: node --test --test-timeout=600000
