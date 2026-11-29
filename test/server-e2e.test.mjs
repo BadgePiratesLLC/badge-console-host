@@ -87,6 +87,31 @@ function fakeBadge({ validCode = '654321', deviceToken = 'test-token-123', haEnt
       });
       return;
     }
+    if (req.method === 'POST' && req.url === '/ha-config/reorder') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const { moves } = JSON.parse(body || '{}');
+        for (const m of moves || []) {
+          const card = live.get(m.id);
+          if (card) live.set(m.id, { ...card, order: m.order });
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      });
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/ha-config/remove') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const { id } = JSON.parse(body || '{}');
+        live.delete(id);
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      });
+      return;
+    }
     if (req.method === 'POST' && req.url === '/pair') {
       let body = '';
       req.on('data', (c) => { body += c; });
@@ -351,11 +376,14 @@ test('GET /api/cards returns console order, enriched with ownerId, and marks a b
 
   const unmanaged = cards.find((c) => c.id === 'scene.office_accent_lights');
   assert.equal(unmanaged.ownerId, null);
-  assert.equal(unmanaged.removable, false);
-  assert.equal(unmanaged.removeScope, null);
+  // Nexus 3d4086d4 item 6: a badge-direct card is removable/reorderable
+  // too now, via the badge's own /ha-config/reorder and /ha-config/remove
+  // — it's just not managed through this app's cardOwner relay.
+  assert.equal(unmanaged.removable, true);
+  assert.equal(unmanaged.removeScope, 'ha-direct');
 });
 
-test('POST /api/cards/reorder persists and pushes a new order for managed cards, ignoring a badge-direct id in the same call', async (t) => {
+test('POST /api/cards/reorder persists for managed cards and relays a badge-direct id straight to the badge', async (t) => {
   const badge = fakeBadge({ seedCards: [{ id: 'scene.office_accent_lights', title: 'Accent', type: 'button', order: 0 }] });
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   const badgePort = badge.server.address().port;
@@ -384,7 +412,7 @@ test('POST /api/cards/reorder persists and pushes a new order for managed cards,
   });
   assert.equal(reorderRes.status, 200);
   const reorderBody = await reorderRes.json();
-  assert.equal(reorderBody.moved, 1, 'the badge-direct id is dropped, only the managed one counts');
+  assert.equal(reorderBody.moved, 2, 'both the managed and the badge-direct card count');
 
   // handleMove()'s refresh poll is fire-and-forget, and this file's shared
   // runtime singleton may still have an unrelated leftover poll for this
@@ -400,6 +428,9 @@ test('POST /api/cards/reorder persists and pushes a new order for managed cards,
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.equal(order, 7);
+
+  const { cards: finalCards } = await fetch(`${base}/api/cards`).then((r) => r.json());
+  assert.equal(finalCards.find((c) => c.id === 'scene.office_accent_lights')?.order, 0, 'badge-direct id was relayed straight to the badge');
 });
 
 test('POST /api/cards/:id/remove disables a single-instance feed (order=feed scope) and the card is gone from the badge', async (t) => {
@@ -465,7 +496,7 @@ test('POST /api/cards/:id/remove on a multi-instance feed (stocks) drops just th
   assert.equal(stocksFeed.config.settings.symbols, 'MSFT');
 });
 
-test('POST /api/cards/:id/remove on a badge-direct id is rejected with a clear message, not silently accepted', async (t) => {
+test('POST /api/cards/:id/remove on a badge-direct id relays to the badge\'s own /ha-config/remove', async (t) => {
   const badge = fakeBadge({ seedCards: [{ id: 'scene.office_accent_lights', title: 'Accent', type: 'button', order: 0 }] });
   await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
   const badgePort = badge.server.address().port;
@@ -482,9 +513,10 @@ test('POST /api/cards/:id/remove on a badge-direct id is rejected with a clear m
   });
 
   const res = await fetch(`${base}/api/cards/scene.office_accent_lights/remove`, { method: 'POST' });
-  assert.equal(res.status, 400);
-  const body = await res.json();
-  assert.match(body.error, /badge's own Home Assistant connection/);
+  assert.equal(res.status, 200);
+
+  const { cards } = await fetch(`${base}/api/cards`).then((r) => r.json());
+  assert.ok(!cards.some((c) => c.id === 'scene.office_accent_lights'));
 });
 
 test('POST /api/cards/add enables a not-yet-enabled single-instance feed with the submitted settings', async (t) => {

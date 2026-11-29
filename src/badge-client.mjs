@@ -101,6 +101,58 @@ export async function getHaStatus(host, port, { timeoutMs = 4000 } = {}) {
 }
 
 /**
+ * POST /ha-config/reorder (Nexus 3d4086d4 item 6) — moves one or more of
+ * the badge's own HA-direct cards within its own watch list. Token-gated
+ * like /ha-status. `moves` is the same {id, order}[] shape
+ * /api/cards/reorder already takes from the browser; server.mjs splits out
+ * just the HA-direct subset before calling this.
+ */
+export async function reorderHaEntities(host, port, moves, { timeoutMs = 5000 } = {}) {
+  const token = await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/ha-config/reorder'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify({ moves }),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`Badge rejected HA reorder (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * POST /ha-config/remove (Nexus 3d4086d4 item 6) — drops one of the
+ * badge's own HA-direct cards from its watch list entirely. Token-gated
+ * like /ha-status. This app has no HA host/token to re-POST the whole
+ * /ha-config body with, which is exactly why the badge exposes this as a
+ * standalone route instead of requiring a full reconfigure.
+ */
+export async function removeHaEntity(host, port, id, { timeoutMs = 5000 } = {}) {
+  const token = await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/ha-config/remove'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify({ id }),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`Badge rejected HA remove (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * GET the badge's own OTA status (Nexus ad98fbf6): the version it's
  * currently running plus whatever its OtaWorker last found during its
  * periodic 6h check or an explicit checkBadgeForUpdate() below —

@@ -193,7 +193,11 @@ function buildCard(symbol, quote, { open, stale, order }) {
     subtitle,
     state,
     icon: up ? 'stock-up' : 'stock-down',
-    color: '#6C4FD6',
+    // Nexus 3d4086d4 item 7: tile color now follows the day's direction
+    // (mirrors FeedClient.cpp's standalone stock feed) instead of a fixed
+    // purple that told you nothing the up/down triangle icon didn't
+    // already — green on up, red on down.
+    color: up ? '#1E8A4C' : '#C0392B',
     order,
     updatedAt: Date.now(),
     ttlSeconds: 1800,

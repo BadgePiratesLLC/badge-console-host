@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import sea from 'node:sea';
 import { loadConfig, saveConfig, updateConfig, getFeedConfig } from './config-store.mjs';
 import { setSecret, deleteSecret, hasSecret } from './credential-store.mjs';
-import { exchangePairCode, setBadgeToken, getOtaStatus, checkBadgeForUpdate, triggerBadgeUpdate, getHaStatus, getCards } from './badge-client.mjs';
+import { exchangePairCode, setBadgeToken, getOtaStatus, checkBadgeForUpdate, triggerBadgeUpdate, getHaStatus, getCards, reorderHaEntities, removeHaEntity } from './badge-client.mjs';
 import { browse as mdnsBrowse } from './mdns.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
@@ -161,8 +161,12 @@ async function handleApi(req, res, pathname) {
   // A card with no `ownerId` (cardOwner has no entry for its id) is one
   // the badge watches directly over its own Home Assistant connection
   // (POST /ha-config, provisioned outside this app entirely — see
-  // findHaOverlap()'s header comment) — this app has no settings for it
-  // and no way to remove it, so it's listed read-only.
+  // findHaOverlap()'s header comment). This app has no settings for it and
+  // can't re-point which entity it shows, but it CAN still move/remove it
+  // (Nexus 3d4086d4 item 6) via the badge's own POST /ha-config/reorder and
+  // /ha-config/remove, rather than the cardOwner-mediated relay every other
+  // card uses — see removeScope: 'ha-direct' below and the reorder/remove
+  // handlers that branch on it.
   if (pathname === '/api/cards' && req.method === 'GET') {
     const cfg = loadConfig();
     if (!cfg.badge.paired || !cfg.badge.host) {
@@ -194,10 +198,12 @@ async function handleApi(req, res, pathname) {
           // A single-instance plugin (weather, sports, openai, ...) has no
           // removeCardValue — its one card only goes away by disabling the
           // whole feed, same effect, different lever (see POST
-          // /api/cards/:id/remove below).
-          removable: !!plugin,
-          removeScope: !plugin ? null : typeof plugin.removeCardValue === 'function' ? 'instance' : 'feed',
-          reorderable: !!plugin,
+          // /api/cards/:id/remove below). An unowned card is HA-direct —
+          // removable/reorderable via the badge's own /ha-config routes,
+          // not this app's cardOwner relay (Nexus 3d4086d4 item 6).
+          removable: !!plugin || !ownerId,
+          removeScope: plugin ? (typeof plugin.removeCardValue === 'function' ? 'instance' : 'feed') : !ownerId ? 'ha-direct' : null,
+          reorderable: !!plugin || !ownerId,
         };
       })
       .sort((a, b) => a.order - b.order);
@@ -216,16 +222,26 @@ async function handleApi(req, res, pathname) {
     if (!Array.isArray(body.moves) || body.moves.length === 0) {
       return sendJson(res, 400, { error: 'missing moves array' });
     }
-    // A badge-direct card (no owning plugin) has nothing for handleMove()
-    // to re-poll/push through — silently drop those rather than failing
-    // the whole reorder over one unmanaged card caught in the drag.
-    const moves = body.moves.filter((m) => m && typeof m.id === 'string' && runtime.cardOwner.has(m.id));
-    if (moves.length === 0) {
-      return sendJson(res, 400, { error: 'none of the moved cards are managed by this app' });
+    const validMoves = body.moves.filter((m) => m && typeof m.id === 'string' && typeof m.order === 'number');
+    // Owned cards go through handleMove() (cardOverrides, re-push);
+    // HA-direct cards (no cardOwner entry — Nexus 3d4086d4 item 6) go
+    // straight to the badge's own /ha-config/reorder, since there's no
+    // owning plugin for handleMove() to re-poll/push through.
+    const ownedMoves = validMoves.filter((m) => runtime.cardOwner.has(m.id));
+    const haMoves = validMoves.filter((m) => !runtime.cardOwner.has(m.id));
+    if (ownedMoves.length === 0 && haMoves.length === 0) {
+      return sendJson(res, 400, { error: 'no valid moves (need {id, order} pairs)' });
     }
     try {
-      await runtime.handleMove(moves);
-      return sendJson(res, 200, { ok: true, moved: moves.length });
+      if (ownedMoves.length > 0) await runtime.handleMove(ownedMoves);
+      if (haMoves.length > 0) {
+        const cfg = loadConfig();
+        if (!cfg.badge.paired || !cfg.badge.host) {
+          return sendJson(res, 502, { ok: false, error: 'Badge is not paired — cannot reorder its HA-direct cards.' });
+        }
+        await reorderHaEntities(cfg.badge.host, cfg.badge.port, haMoves);
+      }
+      return sendJson(res, 200, { ok: true, moved: ownedMoves.length + haMoves.length });
     } catch (e) {
       return sendJson(res, 502, { ok: false, error: e.message });
     }
@@ -242,9 +258,20 @@ async function handleApi(req, res, pathname) {
     const cardId = decodeURIComponent(pathname.split('/')[3]);
     const pluginId = runtime.cardOwner.get(cardId);
     if (!pluginId) {
-      return sendJson(res, 400, {
-        error: 'This card comes from the badge\'s own Home Assistant connection, not this app — there\'s nothing here to remove. Remove it from the badge\'s own HA setup instead.',
-      });
+      // HA-direct card (Nexus 3d4086d4 item 6) — no owning plugin, so drop
+      // it straight off the badge's own watch list via /ha-config/remove
+      // instead of this app's cardOwner-mediated removeCardValue/evictFeed
+      // path, which has nothing to act on here.
+      const cfg = loadConfig();
+      if (!cfg.badge.paired || !cfg.badge.host) {
+        return sendJson(res, 502, { ok: false, error: 'Badge is not paired — cannot remove its HA-direct card.' });
+      }
+      try {
+        await removeHaEntity(cfg.badge.host, cfg.badge.port, cardId);
+        return sendJson(res, 200, { ok: true });
+      } catch (e) {
+        return sendJson(res, 502, { ok: false, error: e.message });
+      }
     }
     const plugin = PLUGINS.find((p) => p.id === pluginId);
     if (!plugin) return sendJson(res, 404, { error: 'no such plugin' });
