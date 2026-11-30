@@ -170,14 +170,20 @@ function buildCard(symbol, quote, { open, stale, order }) {
   const pct = prevClose ? (change / prevClose) * 100 : null;
   const up = change >= 0;
 
+  // Nexus 3d4086d4 (Kevin, 11-30): "I don't see the google stock value".
+  // The headline is the PRICE now, with direction carried by the up/down
+  // stock-up/stock-down triangle icon and the green/red tile color; the
+  // day's % move drops to the subtitle. Supersedes 4ea60fad's
+  // percent-as-headline mockup call.
+  const pctText = pct != null ? `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%` : '—';
   let state = 'ok';
-  let subtitle = `$${price.toFixed(2)}`;
+  let subtitle = pctText;
   if (stale) {
     state = 'warn';
-    subtitle = `$${price.toFixed(2)} · stale`;
+    subtitle = `${pctText} · stale`;
   } else if (!open) {
     state = 'neutral';
-    subtitle = `$${price.toFixed(2)} · closed`;
+    subtitle = `${pctText} · closed`;
   }
 
   return {
@@ -188,7 +194,7 @@ function buildCard(symbol, quote, { open, stale, order }) {
     // tap away, in subtitle. Direction now lives only in the icon
     // (stock-up/stock-down); `state` is reserved for data health
     // (ok/closed/warn-stale), not up-vs-down.
-    value: pct != null ? `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%` : '—',
+    value: `$${price.toFixed(2)}`,
     unit: '',
     subtitle,
     state,
