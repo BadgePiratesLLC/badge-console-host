@@ -85,8 +85,8 @@ test('stocks plugin fetches Stooq first and returns a priced card, no key needed
       const card = result.cards[0];
       assert.equal(card.id, 'stocks-aapl');
       assert.equal(card.title, 'AAPL');
-      assert.equal(card.value, '+0.6%');
-      assert.match(card.subtitle, /\$227\.50/);
+      assert.equal(card.value, '$227.50');
+      assert.match(card.subtitle, /\+0\.6%/);
       assert.equal(card.state, 'ok');
       assert.equal(card.icon, 'stock-up');
     }),
@@ -104,7 +104,7 @@ test('stocks plugin falls back to Yahoo when Stooq errors, without throwing', as
     },
     async () => withFixedNow(MARKET_OPEN_UTC.getTime(), async () => {
       const result = await pollStocks({ settings: { symbols: 'AAPL' }, getSecret: async () => null });
-      assert.equal(result.cards[0].value, '+0.6%');
+      assert.equal(result.cards[0].value, '$227.50');
       assert.equal(result.cards[0].state, 'ok');
     }),
   );
@@ -163,7 +163,7 @@ test('a previously-successful symbol goes stale (warn) instead of blank when eve
       assert.equal(second.cards.length, 1); // never blank
       assert.equal(second.cards[0].state, 'warn');
       assert.match(second.cards[0].subtitle, /stale/);
-      assert.equal(second.cards[0].value, '+0.6%'); // same last-known numbers, not zeroed
+      assert.equal(second.cards[0].value, '$227.50'); // same last-known numbers, not zeroed
     },
   );
 });
@@ -177,7 +177,7 @@ test('stocks plugin marks the market-closed state as neutral, not warn, with the
       const result = await pollStocks({ settings: { symbols: 'AAPL' }, getSecret: async () => null });
       assert.equal(result.cards[0].state, 'neutral');
       assert.match(result.cards[0].subtitle, /closed/);
-      assert.equal(result.cards[0].value, '+0.6%');
+      assert.equal(result.cards[0].value, '$227.50');
     },
   ));
 });
@@ -231,7 +231,7 @@ test('a stored Finnhub key switches the plugin to Finnhub and skips Stooq/Yahoo 
     },
     async () => {
       const result = await pollStocks({ settings: { symbols: 'AAPL' }, getSecret: async () => 'a-finnhub-key' });
-      assert.equal(result.cards[0].value, '+0.6%');
+      assert.equal(result.cards[0].value, '$227.50');
     },
   );
 });
