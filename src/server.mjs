@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import sea from 'node:sea';
 import { loadConfig, saveConfig, updateConfig, getFeedConfig } from './config-store.mjs';
 import { setSecret, deleteSecret, hasSecret } from './credential-store.mjs';
-import { exchangePairCode, setBadgeToken, getOtaStatus, checkBadgeForUpdate, triggerBadgeUpdate, getHaStatus, getCards, reorderHaEntities, removeHaEntity } from './badge-client.mjs';
+import { exchangePairCode, setBadgeToken, getOtaStatus, checkBadgeForUpdate, triggerBadgeUpdate, getHaStatus, getCards, reorderHaEntities, removeHaEntity, changeWifi, getWifiStatus, getDeviceInfo, renameDevice, factoryReset } from './badge-client.mjs';
 import { browse as mdnsBrowse } from './mdns.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
@@ -501,6 +501,111 @@ async function handleApi(req, res, pathname) {
       log.error(`Badge OTA update failed for ${cfg.badge.host}:${cfg.badge.port}: ${e.message}`);
       return sendJson(res, 502, { ok: false, error: e.message });
     }
+  }
+
+  // --- Device name + Wi-Fi change + factory reset (Nexus 4c522109) ---
+  // "Devices > Desk > Change Wi-Fi" / "Devices > rename" from the ticket
+  // spec — this app only ever manages the one paired badge today (the
+  // multi-device "Devices" list is fc835411, not yet landed), so these
+  // routes act on cfg.badge directly, the same way every /api/badge/*
+  // route above does.
+
+  if (pathname === '/api/device' && req.method === 'GET') {
+    const cfg = loadConfig();
+    if (!cfg.badge.paired) return sendJson(res, 409, { error: 'badge is not paired yet' });
+    try {
+      const info = await getDeviceInfo(cfg.badge.host, cfg.badge.port);
+      return sendJson(res, 200, info);
+    } catch (e) {
+      return sendJson(res, 502, { error: e.message });
+    }
+  }
+
+  if (pathname === '/api/device' && req.method === 'POST') {
+    const cfg = loadConfig();
+    if (!cfg.badge.paired) return sendJson(res, 409, { error: 'badge is not paired yet' });
+    const body = await readJsonBody(req);
+    if (typeof body.name !== 'string' || !body.name.trim()) {
+      return sendJson(res, 400, { error: 'missing name' });
+    }
+    try {
+      await renameDevice(cfg.badge.host, cfg.badge.port, body.name.trim());
+      log.info(`Renamed badge at ${cfg.badge.host}:${cfg.badge.port} to "${body.name.trim()}".`);
+      return sendJson(res, 200, { ok: true });
+    } catch (e) {
+      return sendJson(res, 502, { ok: false, error: e.message });
+    }
+  }
+
+  // Kicks off the badge's own async connect/rollback (WiFiChangeManager —
+  // see QACode_27's UsageServer.cpp) and returns as soon as the badge
+  // acknowledges, not once the change resolves — the UI polls
+  // /api/wifi-status for that. Never logs the submitted password.
+  if (pathname === '/api/wifi' && req.method === 'POST') {
+    const cfg = loadConfig();
+    if (!cfg.badge.paired) return sendJson(res, 409, { error: 'badge is not paired yet' });
+    const body = await readJsonBody(req);
+    if (typeof body.ssid !== 'string' || !body.ssid) {
+      return sendJson(res, 400, { error: 'missing ssid' });
+    }
+    const result = await changeWifi(cfg.badge.host, cfg.badge.port, body.ssid, body.password || '');
+    if (!result.ok) {
+      log.error(`Wi-Fi change request for ${cfg.badge.host}:${cfg.badge.port} (ssid "${body.ssid}") failed: ${result.reason}`);
+      return sendJson(res, 502, { ok: false, error: result.reason });
+    }
+    log.info(`Wi-Fi change requested for ${cfg.badge.host}:${cfg.badge.port}: trying ssid "${body.ssid}".`);
+    return sendJson(res, 202, { ok: true });
+  }
+
+  if (pathname === '/api/wifi-status' && req.method === 'GET') {
+    const cfg = loadConfig();
+    if (!cfg.badge.paired) return sendJson(res, 409, { error: 'badge is not paired yet' });
+    try {
+      const status = await getWifiStatus(cfg.badge.host, cfg.badge.port);
+      return sendJson(res, 200, status);
+    } catch (e) {
+      // Nexus 4c522109: a badge that just switched to a different network
+      // than the one this host is on will drop this request entirely —
+      // that's expected, not an error the UI should alarm on. The UI's own
+      // poll loop already distinguishes "unreachable" from a real badge-
+      // reported state.
+      return sendJson(res, 502, { error: e.message });
+    }
+  }
+
+  // Irreversible — the ticket's own UI (web/app.js) runs its own type-to-
+  // confirm step before ever calling this; `confirm:true` here is just
+  // this route's own guard against a stray/accidental call, same as the
+  // badge's own POST /factory-reset.
+  if (pathname === '/api/factory-reset' && req.method === 'POST') {
+    const cfg = loadConfig();
+    if (!cfg.badge.paired) return sendJson(res, 409, { error: 'badge is not paired yet' });
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      return sendJson(res, 400, { error: 'missing {"confirm":true} — this action is irreversible' });
+    }
+    // Captured before updateConfig() below mutates cfg.badge in place —
+    // otherwise the log line after it would report the just-cleared
+    // null/null instead of which badge this actually was.
+    const { host: resetHost, port: resetPort } = cfg.badge;
+    try {
+      await factoryReset(resetHost, resetPort);
+    } catch (e) {
+      // The badge replies 200 then reboots mid-connection on its own
+      // success path (same shape as /ota-update) — a drop/abort here is
+      // expected, not a failure. Only a real rejection (bad token, badge
+      // reachable but said no) is worth surfacing.
+      log.error(`Factory reset request for ${resetHost}:${resetPort} may not have landed: ${e.message}`);
+    }
+    // The badge is wiping its own pairing token as part of this — forget
+    // it on this side too, or the next push would just 401 forever against
+    // a token the badge no longer has.
+    updateConfig((c) => {
+      c.badge = { host: null, port: null, paired: false };
+    });
+    runtime.reschedule();
+    log.info(`Factory reset requested for ${resetHost}:${resetPort} — forgetting local pairing.`);
+    return sendJson(res, 200, { ok: true });
   }
 
   return null; // not an API route

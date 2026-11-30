@@ -318,3 +318,137 @@ export async function exchangePairCode(host, port, code) {
     clearTimeout(timer);
   }
 }
+
+/**
+ * POST /wifi {ssid, password} — Nexus 4c522109 section A1: change the
+ * badge's Wi-Fi while it's still online. Token-gated on the badge's side
+ * and rate-limited there like /pair (one change at a time, plus a cooldown
+ * after it resolves) — a 429 here means that, not a wrong password (there
+ * is no password check on this side of the wire at all). A 409 means the
+ * badge has no known-good network on file to roll back to and refused to
+ * even try. This function never logs or returns the password anywhere;
+ * the caller's own copy is this function's only read of it.
+ */
+export async function changeWifi(host, port, ssid, password) {
+  const token = await getBadgeToken();
+  if (!token) return { ok: false, reason: 'Badge is not paired yet — no auth token stored.' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/wifi'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify({ ssid, password }),
+      signal: controller.signal,
+    });
+    if (res.status === 429) {
+      return { ok: false, reason: 'A Wi-Fi change is already in progress on the badge, or one just finished — try again shortly.' };
+    }
+    if (res.status === 409) {
+      return { ok: false, reason: 'The badge has no known-good network on file to roll back to, so it refused to switch.' };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      return { ok: false, reason: `Badge rejected the request (HTTP ${res.status}): ${text.slice(0, 200)}` };
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, reason: `Could not reach ${host}:${port} — ${e.message}` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * GET /wifi-status — poll target for the change kicked off above. Never
+ * carries a password in either direction (Mudge's note on Nexus 4c522109):
+ * only `state` ("idle"/"connecting"/"connected"/"rolled_back"),
+ * `attemptedSsid`, and `currentSsid`.
+ */
+export async function getWifiStatus(host, port, { timeoutMs = 4000 } = {}) {
+  const token = await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/wifi-status'), {
+      headers: { 'X-Auth-Token': token },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Badge rejected GET /wifi-status (HTTP ${res.status})`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * GET /device — Nexus 4c522109 section B: the badge's current name, for
+ * the Devices list / rename UI.
+ */
+export async function getDeviceInfo(host, port, { timeoutMs = 4000 } = {}) {
+  const token = await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/device'), {
+      headers: { 'X-Auth-Token': token },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Badge rejected GET /device (HTTP ${res.status})`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * POST /device {name} — "Devices > rename" from the ticket spec. The badge
+ * re-advertises mDNS under the new name immediately; this call itself just
+ * confirms the badge accepted it.
+ */
+export async function renameDevice(host, port, name, { timeoutMs = 5000 } = {}) {
+  const token = await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/device'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify({ name }),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`Badge rejected rename (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * POST /factory-reset {confirm:true} — Nexus 4c522109 section C.
+ * Irreversible: the badge wipes Wi-Fi, its name, pairing, and every card,
+ * then reboots to first-run. Callers must have already gotten the human to
+ * confirm — this function adds no confirm step of its own, it's the one
+ * that actually does it.
+ */
+export async function factoryReset(host, port, { timeoutMs = 5000 } = {}) {
+  const token = await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/factory-reset'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify({ confirm: true }),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`Badge rejected factory reset (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
