@@ -54,3 +54,24 @@ test('when the file backend is the one actually used, it writes 0600-mode files 
 test('getSecret returns null for a never-stored account', async () => {
   assert.equal(await getSecret('bch-test-service', 'never-stored'), null);
 });
+
+test('getSecret caches after first read — a backend-level deletion that bypasses deleteSecret does not change the result (Nexus d05aa1d1)', async () => {
+  const result = await setSecret('bch-test-service', 'cache-check', 'cached-value');
+  assert.equal(await getSecret('bch-test-service', 'cache-check'), 'cached-value');
+
+  if (result.backend === 'file') {
+    // Reach around setSecret/deleteSecret and remove the on-disk copy
+    // directly — a real backend failure or an out-of-band wipe. If
+    // getSecret still hit the backend on every call, this would now
+    // return null; the cache should mean it doesn't even look.
+    const secretsDir = path.join(scratch, '.badge-console-host', 'secrets');
+    for (const f of fs.readdirSync(secretsDir).filter((x) => x.includes('cache-check'))) {
+      fs.unlinkSync(path.join(secretsDir, f));
+    }
+  }
+
+  assert.equal(await getSecret('bch-test-service', 'cache-check'), 'cached-value');
+  await deleteSecret('bch-test-service', 'cache-check');
+  // deleteSecret must invalidate the cache, not just the backend.
+  assert.equal(await getSecret('bch-test-service', 'cache-check'), null);
+});

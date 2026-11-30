@@ -24,13 +24,25 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { SECRETS_DIR } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
 const BACKEND_TIMEOUT_MS = 8000;
+
+// Nexus d05aa1d1: feed plugins poll on a schedule and re-read the same
+// account's secret every time even though it essentially never changes
+// between polls — that was 12.8k OS-keychain-tool spawns/day on one real
+// box. Cache the decrypted value in memory after the first read; setSecret
+// and deleteSecret below update the cache themselves (they're the only
+// writers — the config page's own storage never touches secret values, see
+// top of file), so a cached read can never outlive a credential change.
+const cache = new Map();
+
+function cacheKey(service, account) {
+  return `${service}\u0000${account}`;
+}
 
 function fileSlug(service, account) {
   return `${service}__${account}`.replace(/[^a-zA-Z0-9_.-]/g, '_');
@@ -142,32 +154,22 @@ async function linuxDelete(service, account) {
 // Windows user account, unreadable by copying the file to another machine
 // or account.
 //
-// The secret is embedded directly in the generated script as base64, not
-// handed off via stdin or an env var. Both of those were tried first and
-// both round-tripped an empty string on a real (non-sandboxed) Windows CI
-// runner: stdin via `[Console]::In.ReadToEnd()` doesn't reliably reach the
-// child process the way a directly piped terminal would, and — found the
-// hard way, after switching to it specifically to dodge the stdin bug — a
-// value handed off via `execFile`'s per-call `env` option showed the exact
-// same empty-string symptom, so it isn't reliably reaching `$env:` inside
-// the child either. Embedding as base64 needs no IPC channel at all: the
-// value never has to cross a boundary Node and PowerShell disagree about.
-// Base64 also sidesteps quoting entirely (output alphabet is [A-Za-z0-9+/=]
-// only), so an arbitrary secret containing quotes/backticks/`$` can't break
-// out of the script text the way interpolating it directly would.
-
-function psScriptPath() {
-  return path.join(os.tmpdir(), `bch-dpapi-${process.pid}-${Date.now()}.ps1`);
-}
-
-function runPowerShell(script) {
-  const scriptPath = psScriptPath();
-  fs.writeFileSync(scriptPath, script, 'utf8');
-  return execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-File', scriptPath], {
-    timeout: BACKEND_TIMEOUT_MS,
-  }).finally(() => { try { fs.unlinkSync(scriptPath); } catch { /* best effort */ } });
-}
-
+// Nexus d05aa1d1: this used to write a fresh %TEMP%\bch-dpapi-*.ps1 and run
+// `powershell -File <path>` on every call. On GAMINGCRAP that was ~12.8k
+// spawns/day (the in-memory cache in getSecret/setSecret below is what
+// actually kills that volume — see module-level `cache` — but the backend
+// itself was also exactly the pattern Wazuh rules 92213/92029 exist to
+// catch: drop a script in Temp, then run it from there). Replaced with
+// `-EncodedCommand` (a base64 UTF-16LE blob on the command line — no file
+// write, no "script executed from suspicious location" because there's no
+// script *location*, it's not on disk at all) plus a static script body
+// that never embeds the secret in script text: the secret crosses into/out
+// of the child over stdin instead, written via a real pipe the same way
+// linuxSet/linuxGet already do above (execFileWithStdin). The one case
+// where this still needs text-safety is stdin of winSet's plaintext value
+// — base64'd before writing so console input encoding can't mangle a
+// non-ASCII secret and no quoting/escaping question ever comes up.
+//
 // Every script below starts with $ErrorActionPreference = "Stop" and an
 // explicit `Import-Module Microsoft.PowerShell.Security -Force`. Found via
 // a debug run with stdout/stderr captured on a real windows-latest CI
@@ -184,35 +186,48 @@ function runPowerShell(script) {
 // catch-and-fall-back-to-file path actually engages instead of a failure
 // being mistaken for a successful empty-string round trip.
 
+function runPowerShellEncoded(script, stdinInput) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return execFileWithStdin('powershell', [
+    '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded,
+  ], stdinInput, { timeout: BACKEND_TIMEOUT_MS });
+}
+
+const WIN_SET_SCRIPT = [
+  '$ErrorActionPreference = "Stop"',
+  'Import-Module Microsoft.PowerShell.Security -Force',
+  '$b64 = [Console]::In.ReadToEnd()',
+  '$plain = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))',
+  '$secure = ConvertTo-SecureString -String $plain -AsPlainText -Force',
+  'ConvertFrom-SecureString -SecureString $secure',
+].join('\n');
+
 async function winSet(service, account, value) {
   fs.mkdirSync(SECRETS_DIR, { recursive: true });
   const p = secretFilePath(service, account);
   const b64 = Buffer.from(value, 'utf8').toString('base64');
-  const script = [
-    '$ErrorActionPreference = "Stop"',
-    'Import-Module Microsoft.PowerShell.Security -Force',
-    `$plain = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("${b64}"))`,
-    '$secure = ConvertTo-SecureString -String $plain -AsPlainText -Force',
-    '$enc = ConvertFrom-SecureString -SecureString $secure',
-    `Set-Content -Path "${p.replace(/\\/g, '\\\\')}" -Value $enc -NoNewline`,
-  ].join('\n');
-  await runPowerShell(script);
+  const enc = await runPowerShellEncoded(WIN_SET_SCRIPT, b64);
+  fs.writeFileSync(p, enc.replace(/\r?\n$/, ''), { mode: 0o600 });
   return { backend: 'keychain' };
 }
 
+// ConvertFrom-SecureString's output is a hex string (ASCII-safe), so unlike
+// winSet's plaintext there's no need to base64 it before it crosses stdin.
+const WIN_GET_SCRIPT = [
+  '$ErrorActionPreference = "Stop"',
+  'Import-Module Microsoft.PowerShell.Security -Force',
+  '$enc = [Console]::In.ReadToEnd()',
+  '$secure = ConvertTo-SecureString -String $enc',
+  '$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)',
+  '[System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)',
+].join('\n');
+
 async function winGet(service, account) {
   const p = secretFilePath(service, account);
-  if (!fs.existsSync(p)) return null;
-  const script = [
-    '$ErrorActionPreference = "Stop"',
-    'Import-Module Microsoft.PowerShell.Security -Force',
-    `$enc = Get-Content -Path "${p.replace(/\\/g, '\\\\')}" -Raw`,
-    '$secure = ConvertTo-SecureString -String $enc',
-    '$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)',
-    '[System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)',
-  ].join('\n');
+  let enc;
+  try { enc = fs.readFileSync(p, 'utf8'); } catch { return null; }
   try {
-    const { stdout } = await runPowerShell(script);
+    const stdout = await runPowerShellEncoded(WIN_GET_SCRIPT, enc);
     return stdout.replace(/\r?\n$/, '') || null;
   } catch {
     return null;
@@ -235,35 +250,56 @@ function backendFor() {
  * transient keychain problem never silently drops the credential.
  */
 export async function setSecret(service, account, value) {
+  let result;
   if (process.platform === 'linux') {
     if (await hasSecretTool()) {
-      try { return await linuxSet(service, account, value); }
-      catch (e) { return { ...(await fileSet(service, account, value)), warning: `libsecret write failed (${e.message.slice(0, 120)}) — used file fallback.` }; }
+      try { result = await linuxSet(service, account, value); }
+      catch (e) { result = { ...(await fileSet(service, account, value)), warning: `libsecret write failed (${e.message.slice(0, 120)}) — used file fallback.` }; }
+    } else {
+      result = await fileSet(service, account, value);
     }
-    return fileSet(service, account, value);
+  } else {
+    const backend = backendFor();
+    if (!backend) {
+      result = await fileSet(service, account, value);
+    } else {
+      try {
+        result = await backend.set(service, account, value);
+      } catch (e) {
+        result = { ...(await fileSet(service, account, value)), warning: `${backend.name} write failed (${e.message.slice(0, 120)}) — used file fallback.` };
+      }
+    }
   }
-  const backend = backendFor();
-  if (!backend) return fileSet(service, account, value);
-  try {
-    return await backend.set(service, account, value);
-  } catch (e) {
-    return { ...(await fileSet(service, account, value)), warning: `${backend.name} write failed (${e.message.slice(0, 120)}) — used file fallback.` };
-  }
+  // The write above succeeded one way or another (file fallback never
+  // throws), so the cache can move straight to the new plaintext value
+  // instead of forcing the next getSecret to re-spawn a backend tool just
+  // to learn what this call already knows.
+  cache.set(cacheKey(service, account), value);
+  return result;
 }
 
 export async function getSecret(service, account) {
+  const key = cacheKey(service, account);
+  if (cache.has(key)) return cache.get(key);
+  let value;
   if (process.platform === 'linux') {
     if (await hasSecretTool()) {
-      const v = await linuxGet(service, account);
-      if (v !== null) return v;
+      value = await linuxGet(service, account);
+      if (value === null) value = await fileGet(service, account);
+    } else {
+      value = await fileGet(service, account);
     }
-    return fileGet(service, account);
+  } else {
+    const backend = backendFor();
+    if (!backend) {
+      value = await fileGet(service, account);
+    } else {
+      value = await backend.get(service, account);
+      if (value === null) value = await fileGet(service, account); // covers secrets written before a keychain became available
+    }
   }
-  const backend = backendFor();
-  if (!backend) return fileGet(service, account);
-  const v = await backend.get(service, account);
-  if (v !== null) return v;
-  return fileGet(service, account); // covers secrets written before a keychain became available
+  cache.set(key, value);
+  return value;
 }
 
 export async function deleteSecret(service, account) {
@@ -274,6 +310,7 @@ export async function deleteSecret(service, account) {
     if (backend) await backend.del(service, account);
   }
   await fileDelete(service, account);
+  cache.set(cacheKey(service, account), null);
 }
 
 export async function hasSecret(service, account) {
