@@ -1,5 +1,7 @@
 # badge-console-host
 
+![Badge Pirates desk console showing a 3x3 grid: Bookshelf light, KC weather, office temperature, TSLA and GOOG stock tiles, clock, Chiefs score, and OpenAI spend and tokens.](docs/images/product-photo.jpg)
+
 The host half of the BadgePirates desk console badge (CC13, ~150 units
 sold assembled + preloaded with the stand). The badge itself is a dumb
 renderer — it stores and displays small generic "cards" and nothing else.
