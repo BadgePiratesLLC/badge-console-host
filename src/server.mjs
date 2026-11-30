@@ -591,10 +591,18 @@ async function handleApi(req, res, pathname) {
     try {
       await factoryReset(resetHost, resetPort);
     } catch (e) {
+      if (e.explicitRejection) {
+        // The badge is still up and explicitly said no (bad token,
+        // malformed body) — unlike a connection drop/timeout, this is NOT
+        // the expected "it rebooted mid-response" success shape. Surface
+        // the failure and leave pairing intact; forgetting it here would
+        // tell the user their badge was wiped when it wasn't.
+        log.error(`Factory reset request for ${resetHost}:${resetPort} was rejected by the badge: ${e.message}`);
+        return sendJson(res, 502, { error: e.message });
+      }
       // The badge replies 200 then reboots mid-connection on its own
       // success path (same shape as /ota-update) — a drop/abort here is
-      // expected, not a failure. Only a real rejection (bad token, badge
-      // reachable but said no) is worth surfacing.
+      // expected, not a failure.
       log.error(`Factory reset request for ${resetHost}:${resetPort} may not have landed: ${e.message}`);
     }
     // The badge is wiping its own pairing token as part of this — forget

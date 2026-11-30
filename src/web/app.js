@@ -732,11 +732,16 @@ document.getElementById('device-rename-btn').addEventListener('click', async () 
 // win or lose — it's never kept around in the DOM longer than the
 // request that needed it.
 document.getElementById('wifi-change-btn').addEventListener('click', async () => {
-  const ssid = document.getElementById('wifi-ssid-input').value.trim();
+  // Nexus 4c522109 (Codex review finding): sent verbatim, not trimmed — an
+  // SSID with a leading/trailing space is a different network than its
+  // trimmed form, so trimming here would have the badge try (and roll
+  // back from) a network the user never typed. .trim() is only for the
+  // emptiness check below.
+  const ssid = document.getElementById('wifi-ssid-input').value;
   const passwordInput = document.getElementById('wifi-password-input');
   const password = passwordInput.value;
   const resultEl = document.getElementById('wifi-change-result');
-  if (!ssid) { resultEl.textContent = 'SSID cannot be empty.'; return; }
+  if (!ssid.trim()) { resultEl.textContent = 'SSID cannot be empty.'; return; }
 
   const btn = document.getElementById('wifi-change-btn');
   btn.disabled = true;

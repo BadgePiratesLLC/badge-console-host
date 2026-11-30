@@ -78,6 +78,7 @@ function fakeBadge({ deviceToken = 'test-token-123', deviceName = 'Desk Console 
         const parsed = JSON.parse(body || '{}');
         if (parsed.confirm !== true) { res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('missing confirm'); return; }
         if (factoryResetBehavior === 'drop') { req.socket.destroy(); return; }
+        if (factoryResetBehavior === 'reject') { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('forbidden'); return; }
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end('ok — resetting');
         return;
@@ -269,4 +270,24 @@ test('POST /api/factory-reset still forgets local pairing even if the badge drop
   const stateRes = await fetch(`${base}/api/state`);
   const state = await stateRes.json();
   assert.equal(state.badge.paired, false);
+});
+
+test('POST /api/factory-reset surfaces an explicit badge rejection and keeps pairing intact', async (t) => {
+  // Nexus 4c522109 (Codex review finding): unlike a connection drop, a
+  // badge that is still up and explicitly said no (HTTP 403 here) did NOT
+  // reset — the route must not tell the user it did, and must not forget
+  // a pairing that's still valid.
+  const { base } = await pairedHost(t, { factoryResetBehavior: 'reject' }, 48291);
+  const res = await fetch(`${base}/api/factory-reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  });
+  assert.equal(res.status, 502);
+  const body = await res.json();
+  assert.match(body.error, /403/);
+
+  const stateRes = await fetch(`${base}/api/state`);
+  const state = await stateRes.json();
+  assert.equal(state.badge.paired, true);
 });

@@ -447,7 +447,17 @@ export async function factoryReset(host, port, { timeoutMs = 5000 } = {}) {
       signal: controller.signal,
     });
     const text = await res.text().catch(() => '');
-    if (!res.ok) throw new Error(`Badge rejected factory reset (HTTP ${res.status}): ${text.slice(0, 200)}`);
+    if (!res.ok) {
+      // Nexus 4c522109 (Codex review finding): distinct from the
+      // connection-drop/timeout case below, which is the badge's expected
+      // success path (it reboots mid-response) — an explicit non-2xx means
+      // the badge is still up and said no (bad token, malformed body). The
+      // caller must tell those apart: only the drop/timeout case should be
+      // treated as "probably worked, forget pairing anyway."
+      const err = new Error(`Badge rejected factory reset (HTTP ${res.status}): ${text.slice(0, 200)}`);
+      err.explicitRejection = true;
+      throw err;
+    }
   } finally {
     clearTimeout(timer);
   }
