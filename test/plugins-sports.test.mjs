@@ -79,16 +79,18 @@ function scheduleResponse(events) {
 
 // Mirrors sports.mjs's own formatDayTime() so these tests assert the
 // right day/time regardless of which timezone they happen to run in
-// (Date.getHours()/getDay() are local-time calls on both sides).
+// (Date.getHours()/getDay() are local-time calls on both sides). 24-hour
+// clock, matching the fix for the firmware's 15-char CARD_VALUE_MAX_LEN
+// (CardStore::Card::value is char[16], no ellipsis on overflow).
 function expectedDayTime(iso) {
   const d = new Date(iso);
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const hours24 = d.getHours();
-  const ampm = hours24 >= 12 ? 'PM' : 'AM';
-  const hours12 = hours24 % 12 || 12;
+  const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${days[d.getDay()]} ${hours12}:${mm} ${ampm}`;
+  return `${days[d.getDay()]} ${hh}:${mm}`;
 }
+
+const CARD_VALUE_MAX_LEN = 15;
 
 function withFetchFor({ team, schedule }, fn) {
   return withMockFetch(async (url) => {
@@ -169,7 +171,7 @@ test('final +49h after game end: past the 48h hold, shows the next game', async 
     withFixedNow(GAME_END + 49 * 60 * 60 * 1000, () =>
       pollSports({ settings: { team: 'KC', sport: 'football/nfl' }, getSecret: async () => null }).then((result) => {
         const card = result.cards[0];
-        assert.equal(card.value, `${expectedDayTime(next.date)} vs DEN`); // KC is home in farNextGame()
+        assert.equal(card.value, `${expectedDayTime(next.date)} vsDEN`); // KC is home in farNextGame()
         assert.equal(card.state, 'neutral');
       })));
   assert.ok(FINAL_CUTOFF < GAME_END + 49 * 60 * 60 * 1000); // sanity: the fixture really is past the cutoff
@@ -193,7 +195,7 @@ test('next game sooner than 48h away flips over early, even inside the 48h final
     withFixedNow(GAME_END + 1 * 60 * 60 * 1000, () =>
       pollSports({ settings: { team: 'KC', sport: 'football/nfl' }, getSecret: async () => null }).then((result) => {
         const card = result.cards[0];
-        assert.match(card.value, / @ DEN$/); // KC is away this time
+        assert.match(card.value, /@DEN$/); // KC is away this time
         assert.doesNotMatch(card.value, /^[WLT] /);
       })));
 });
@@ -203,7 +205,7 @@ test('bye week: next game is far out, shown once the prior final has expired', a
   await withFetchFor({ team: teamResponse(), schedule: scheduleResponse([LAST_FINAL, afterBye]) }, () =>
     withFixedNow(GAME_END + 49 * 60 * 60 * 1000, () =>
       pollSports({ settings: { team: 'KC', sport: 'football/nfl' }, getSecret: async () => null }).then((result) => {
-        assert.equal(result.cards[0].value, `${expectedDayTime(afterBye.date)} vs DEN`);
+        assert.equal(result.cards[0].value, `${expectedDayTime(afterBye.date)} vsDEN`);
       })));
 });
 
@@ -230,6 +232,50 @@ test('next game away from home formats with "@", not "vs"', async () => {
   await withFetchFor({ team: teamResponse(), schedule: scheduleResponse([LAST_FINAL, awayGame]) }, () =>
     withFixedNow(GAME_END + 49 * 60 * 60 * 1000, () =>
       pollSports({ settings: { team: 'KC', sport: 'football/nfl' }, getSecret: async () => null }).then((result) => {
-        assert.equal(result.cards[0].value, `${expectedDayTime(awayGame.date)} @ DEN`);
+        assert.equal(result.cards[0].value, `${expectedDayTime(awayGame.date)} @DEN`);
+      })));
+});
+
+// Regression guard for the clipping bug Gilfoyle caught live on GAMINGCRAP
+// (Nexus 32b94558): the badge's CardStore::Card::value is a fixed char[16]
+// with no ellipsis on overflow, so a next-game value that's even 1 char
+// over CARD_VALUE_MAX_LEN comes back from the firmware silently cut
+// mid-word. Covers both the worst-case 12:00 home-game time and an
+// abbreviation longer than the usual 2-3 chars.
+test('next-game value never exceeds the firmware card value field width', async () => {
+  const noonHomeGame = makeEvent({
+    dateIso: '2026-12-13T12:00:00Z', // local noon regardless of host TZ offset within the day
+    state: 'pre',
+    shortDetail: 'scheduled',
+    homeAbbr: 'KC',
+    homeScore: 0,
+    awayAbbr: 'DEN',
+    awayScore: 0,
+  });
+  await withFetchFor({ team: teamResponse(), schedule: scheduleResponse([LAST_FINAL, noonHomeGame]) }, () =>
+    withFixedNow(GAME_END + 49 * 60 * 60 * 1000, () =>
+      pollSports({ settings: { team: 'KC', sport: 'football/nfl' }, getSecret: async () => null }).then((result) => {
+        assert.ok(
+          result.cards[0].value.length <= CARD_VALUE_MAX_LEN,
+          `value "${result.cards[0].value}" (${result.cards[0].value.length} chars) exceeds CARD_VALUE_MAX_LEN=${CARD_VALUE_MAX_LEN}`,
+        );
+      })));
+
+  const longAbbrGame = makeEvent({
+    dateIso: '2026-12-13T12:00:00Z',
+    state: 'pre',
+    shortDetail: 'scheduled',
+    homeAbbr: 'KC',
+    homeScore: 0,
+    awayAbbr: 'ARSENAL', // longer than any real league's team code — exercises the hard clamp
+    awayScore: 0,
+  });
+  await withFetchFor({ team: teamResponse(), schedule: scheduleResponse([LAST_FINAL, longAbbrGame]) }, () =>
+    withFixedNow(GAME_END + 49 * 60 * 60 * 1000, () =>
+      pollSports({ settings: { team: 'KC', sport: 'football/nfl' }, getSecret: async () => null }).then((result) => {
+        assert.ok(
+          result.cards[0].value.length <= CARD_VALUE_MAX_LEN,
+          `value "${result.cards[0].value}" (${result.cards[0].value.length} chars) exceeds CARD_VALUE_MAX_LEN=${CARD_VALUE_MAX_LEN}`,
+        );
       })));
 });

@@ -53,13 +53,14 @@ test('sports plugin returns a live score, next game, or last result — never th
   const card = result.cards[0];
   assert.equal(card.id, 'sports-kc');
   // Live score ("20-17"), last result ("W 24-17" / "L 17-24" / "T 20-20"),
-  // or next game ("Sun 12:00 PM vs DEN" / "Sun 12:00 PM @ DEN", Nexus
-  // 32b94558) — whichever ESPN's current team state is at test time. The
-  // season record this used to show ("8-2") lives in `subtitle` now, not
-  // here.
+  // or next game ("Sun 18:00 vsDEN" / "Sun 18:00 @DEN", Nexus 32b94558 —
+  // 24-hour clock and no space before the opponent, to fit the firmware's
+  // 15-char card value field; see sports.mjs's CARD_VALUE_MAX_LEN comment)
+  // — whichever ESPN's current team state is at test time. The season
+  // record this used to show ("8-2") lives in `subtitle` now, not here.
   assert.match(
     card.value,
-    /^(\d+-\d+|[WLT] \d+-\d+|[A-Za-z]{3} \d{1,2}:\d{2} (AM|PM) (vs|@) [A-Z?]+)$/,
+    /^(\d+-\d+|[WLT] \d+-\d+|[A-Za-z]{3} \d{2}:\d{2} (vs|@)[A-Z?]+)$/,
     `value "${card.value}" should be a live score, W/L result, or next-game day/time/opponent`,
   );
   assert.match(card.subtitle, /\d+-\d+|—/, 'the season record should still be reachable, in the subtitle');
