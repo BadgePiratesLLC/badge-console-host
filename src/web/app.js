@@ -444,11 +444,21 @@ function renderSymbolListSetting(feed, setting) {
   const max = setting.max || 3;
 
   async function save(nextSymbols) {
-    const cleaned = nextSymbols.map((s) => s.trim().toUpperCase()).filter(Boolean);
+    // A slot's own value can itself be a comma list (buyer pasted "AAPL,MSFT,TSLA,GOOGL"
+    // into one box) — expand those before capping so the truncation is visible here
+    // instead of happening silently server-side in parseSymbols() (Nexus 3647aa92 PR14).
+    const cleaned = nextSymbols
+      .flatMap((s) => String(s).split(','))
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    const capped = cleaned.slice(0, max);
+    if (cleaned.length > max) {
+      alert(`Only the first ${max} symbols are kept; dropped: ${cleaned.slice(max).join(', ')}`);
+    }
     await api(`/api/feeds/${feed.id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ settings: { [setting.key]: cleaned.join(',') } }),
+      body: JSON.stringify({ settings: { [setting.key]: capped.join(',') } }),
     });
     loadState();
   }
