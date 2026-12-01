@@ -86,6 +86,12 @@ test('poll() throws when no cities are configured', async () => {
   await assert.rejects(() => poll({ settings: { cities: '' } }), /no cities configured/i);
 });
 
+test('poll() falls back to the default city when a feed is enabled with settings.cities never saved (Nexus 3647aa92)', async () => {
+  const result = await poll({ settings: {} });
+  assert.equal(result.cards.length, 1);
+  assert.equal(result.cards[0].id, 'worldclock-new-york');
+});
+
 test('poll() returns one card per configured city with a clock icon', async () => {
   const result = await poll({ settings: { cities: 'tokyo,london' } });
   assert.equal(result.cards.length, 2);

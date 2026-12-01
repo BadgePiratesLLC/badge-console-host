@@ -172,7 +172,18 @@ function buildCard(city, now, order) {
 }
 
 export async function poll(ctx) {
-  const keys = parseCityKeys(ctx.settings);
+  // Nexus 3647aa92: settingsSchema's `default: 'new-york'` only drives the
+  // Feeds page placeholder — it's never written into settings until the
+  // feed is explicitly saved, so a feed just toggled on (settings.cities
+  // still undefined/missing) hit "No cities configured" instead of
+  // showing the advertised default city. An explicit '' (every city
+  // removed via removeCardValue) is a deliberate empty state, not a
+  // never-configured one, so only nullish falls back here — addCardValue/
+  // editCardValue/removeCardValue deliberately keep using the non-defaulted
+  // parseCityKeys() above them (same reasoning as stocks.mjs's
+  // addCardValue()), since treating settings.cities === undefined as
+  // "already has New York" would block the very first "+Add" from working.
+  const keys = ctx.settings?.cities === undefined ? ['new-york'] : parseCityKeys(ctx.settings);
   if (keys.length === 0) throw new Error('No cities configured.');
   const now = new Date();
   const errors = [];
