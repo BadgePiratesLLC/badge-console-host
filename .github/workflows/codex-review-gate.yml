@@ -15,7 +15,7 @@ on:
   pull_request:
     types: [opened, reopened, synchronize]
   pull_request_review_comment:
-    types: [created]
+    types: [created, edited, deleted]
 
 jobs:
   codex-p1-gate:
