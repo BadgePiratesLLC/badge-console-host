@@ -674,3 +674,38 @@ test('POST /api/cards/add is rejected when the homeassistant entity already matc
   const state = await fetch(`${base}/api/state`).then((r) => r.json());
   assert.equal(state.feeds.find((f) => f.id === 'homeassistant').config.enabled, false, 'the rejected add must not have gone through');
 });
+
+test('Nexus ae06dfe9 (Codex PR #6 P2): a cross-origin POST to a state-changing route is rejected, same-origin and no-Origin requests still work', async (t) => {
+  const badge = fakeBadge();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const badgePort = badge.server.address().port;
+
+  const hostPort = 41747;
+  await start(hostPort);
+  t.after(() => teardown(badge));
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  // The exact repro from Codex's review: an unrelated site's form/fetch
+  // targeting the real badge update route, carrying its own Origin.
+  const forged = await fetch(`${base}/api/badge/ota-update`, {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.equal(forged.status, 403);
+
+  // A request with no Origin header at all (curl, action-server.mjs's own
+  // internal calls) is not a browser cross-site request — must still work.
+  const pairNoOrigin = await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '654321' }),
+  });
+  assert.equal(pairNoOrigin.status, 200);
+
+  // The config page's own same-origin fetch (Origin matches Host) must
+  // still work too.
+  const sameOrigin = await fetch(`${base}/api/state`, {
+    headers: { Origin: base },
+  });
+  assert.equal(sameOrigin.status, 200);
+});

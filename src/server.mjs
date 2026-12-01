@@ -133,7 +133,32 @@ async function rejectHaOverlap(cfg, nextSettings, willBeEnabled) {
   return null;
 }
 
+// Nexus ae06dfe9 (Codex PR #6 P2): this page has no auth of its own (see
+// the file-header comment) — it relies entirely on only being reachable at
+// 127.0.0.1. That stops a remote attacker but not a CSRF one: without this
+// check, any site the user has open in a tab can POST an HTML form straight
+// to a state-changing route like /api/badge/ota-update and it just works,
+// no confirmation shown. Browsers always attach Origin to cross-site
+// requests (including plain <form> POSTs); same-origin requests from this
+// app's own page get it too but it naturally matches Host, so the check is
+// a no-op for legitimate traffic. A request with no Origin header at all
+// (curl, action-server.mjs's own internal calls) is not a cross-site
+// browser request, so there is nothing to validate.
+function originIsTrusted(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 async function handleApi(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !originIsTrusted(req)) {
+    return sendJson(res, 403, { error: 'cross-origin request rejected' });
+  }
+
   // --- Plugins / feeds ---
   if (pathname === '/api/state' && req.method === 'GET') {
     const cfg = loadConfig();
