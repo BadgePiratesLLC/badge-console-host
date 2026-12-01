@@ -18,16 +18,43 @@ export const settingsSchema = [
   { key: 'team', label: 'Team abbreviation (e.g. KC, LAL)', type: 'text', default: 'KC' },
 ];
 
-// "2026-11-29T18:00Z" -> "Sun 12:00" (mockup's next-game format) — day
-// abbreviation + local clock time, no date-library dependency for one call
-// site.
-function formatNextGame(iso) {
+// Nexus 32b94558: "the sports card should only hold the last score for 2
+// days, then switch to the next game" — a completed game's result holds
+// the tile for this long before it flips over to the next scheduled game.
+const FINAL_HOLD_MS = 48 * 60 * 60 * 1000;
+
+// ESPN's site API has no observed field carrying an actual game-end
+// timestamp — checked the team-summary, schedule, and summary/boxscore
+// payloads for the Chiefs during development and all three only ever
+// carry kickoff (`date`). Per the ticket's own fallback rule, treat a
+// 4-hour game length as "ended" when no explicit end time shows up; the
+// `comp.status?.type?.completedDate`-style check below is a defensive
+// guard in case ESPN ever adds one, not something currently observed.
+const DEFAULT_GAME_DURATION_MS = 4 * 60 * 60 * 1000;
+
+function gameEndMs(comp) {
+  const kickoffMs = new Date(comp.date).getTime();
+  const explicit = comp.endDate || comp.status?.type?.completedDate;
+  if (explicit) {
+    const explicitMs = new Date(explicit).getTime();
+    if (!Number.isNaN(explicitMs)) return explicitMs;
+  }
+  return kickoffMs + DEFAULT_GAME_DURATION_MS;
+}
+
+// "2026-11-29T18:00Z" -> "Sun 12:00 PM" — day abbreviation + 12-hour local
+// clock time (the console's own local time, same as every other call
+// site here uses getHours()/getMinutes() for), matching the mockup's
+// "Sun 12:00 PM vs DEN" next-game format.
+function formatDayTime(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const hh = String(d.getHours()).padStart(2, '0');
+  const hours24 = d.getHours();
+  const ampm = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 || 12;
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${days[d.getDay()]} ${hh}:${mm}`;
+  return `${days[d.getDay()]} ${hours12}:${mm} ${ampm}`;
 }
 
 // Picks our side out of a completed game's two competitors by abbreviation
@@ -44,6 +71,17 @@ function formatResult(home, away, abbr) {
   const oppScore = Number(opp?.score?.value ?? opp?.score ?? 0);
   const letter = usScore > oppScore ? 'W' : usScore < oppScore ? 'L' : 'T';
   return { value: `${letter} ${usScore}-${oppScore}`, opponent: opp?.team?.abbreviation };
+}
+
+// "Sun 12:00 PM vs DEN" (home) / "Sun 12:00 PM @ DEN" (away) — Nexus
+// 32b94558 item 3: opponent, home/away, day and local time.
+function formatNextGameValue(comp, abbr) {
+  const home = comp.competitors?.find((c) => c.homeAway === 'home');
+  const away = comp.competitors?.find((c) => c.homeAway === 'away');
+  const isHome = home?.team?.abbreviation === abbr;
+  const opponent = (isHome ? away : home)?.team?.abbreviation || '?';
+  const when = formatDayTime(comp.date) || 'TBD';
+  return `${when} ${isHome ? 'vs' : '@'} ${opponent}`;
 }
 
 // Nexus 05eaf268: single-slot feed (one team at a time, via the Feeds
@@ -78,8 +116,6 @@ export async function poll(ctx) {
   const t = j.team;
   if (!t) throw new Error('ESPN response had no team data.');
 
-  const event = t.nextEvent?.[0];
-  const comp = event?.competitions?.[0];
   const record = t.record?.items?.find((i) => i.type === 'total')?.summary || '—';
   const abbr = t.abbreviation || team.toUpperCase();
 
@@ -96,63 +132,87 @@ export async function poll(ctx) {
   const abbrUpper = abbr.toUpperCase();
   const teamLabel = shortName && shortName.length <= MAX_SHORT_NAME_LEN ? shortName : abbrUpper;
 
+  // Nexus 32b94558: deciding "show the final, or already move on to the
+  // next game" needs the *next* game's kickoff time even while a game is
+  // still inside its 48h final-score hold, and t.nextEvent (the
+  // team-summary endpoint's own pointer) doesn't reliably roll over to the
+  // next scheduled game the instant one ends — so always walk the full
+  // schedule rather than trust nextEvent alone. A failed/empty schedule
+  // fetch just falls through to the "no upcoming game found" wording below
+  // (same "not worth failing the whole poll over a secondary lookup"
+  // philosophy this plugin already used for the bye-week/off-season case).
+  let events = [];
+  try {
+    const schedRes = await fetch(
+      `https://site.api.espn.com/apis/site/v2/sports/${sport}/teams/${encodeURIComponent(team)}/schedule`,
+    );
+    if (schedRes.ok) {
+      const sched = await schedRes.json();
+      events = sched.events || [];
+    }
+  } catch {
+    // keep events = [] — falls through to the "no upcoming game found" case
+  }
+
+  const comps = events.map((e) => e.competitions?.[0]).filter(Boolean);
+  const live = comps.find((c) => c.status?.type?.state === 'in');
+
   let title = teamLabel;
-  // Nexus 365ba2c6: the tile's main value used to be the season record
-  // ("8-2") year-round — the ticket's ask is live score / next game / last
-  // result there instead, with the record demoted to the detail view
-  // (subtitle, shown in CardApp's detail body under the big value).
   let value = '—';
   let subtitle = `no upcoming game found • ${record}`;
   let state = 'neutral';
 
-  if (comp) {
-    const status = comp.status?.type;
-    const home = comp.competitors?.find((c) => c.homeAway === 'home');
-    const away = comp.competitors?.find((c) => c.homeAway === 'away');
-    if (status?.state === 'in') {
-      const { value: resultValue } = formatResult(home, away, abbr);
-      value = resultValue.replace(/^[WLT] /, ''); // score only — game isn't decided yet
-      title = `${teamLabel} ${status.period ? `Q${status.period}` : 'LIVE'}`;
-      subtitle = `${away?.team?.abbreviation} @ ${home?.team?.abbreviation} (${status.shortDetail}) • ${record}`;
-      state = 'ok';
-    } else if (status?.state === 'post') {
+  if (live) {
+    // Rule 1: live score plus the period/clock, if ESPN provides it.
+    const home = live.competitors?.find((c) => c.homeAway === 'home');
+    const away = live.competitors?.find((c) => c.homeAway === 'away');
+    const { value: resultValue } = formatResult(home, away, abbr);
+    value = resultValue.replace(/^[WLT] /, ''); // score only — game isn't decided yet
+    title = `${teamLabel} ${live.status?.period ? `Q${live.status.period}` : 'LIVE'}`;
+    subtitle = `${away?.team?.abbreviation} @ ${home?.team?.abbreviation} (${live.status?.type?.shortDetail || 'live'}) • ${record}`;
+    state = 'ok';
+  } else {
+    const completed = comps
+      .filter((c) => c.status?.type?.state === 'post')
+      .sort((a, b) => new Date(a.date) - new Date(b.date));
+    const upcoming = comps
+      .filter((c) => c.status?.type?.state === 'pre')
+      .sort((a, b) => new Date(a.date) - new Date(b.date));
+    const lastFinal = completed[completed.length - 1];
+    const nextGame = upcoming[0];
+
+    const nextKickoffMs = nextGame ? new Date(nextGame.date).getTime() : null;
+    // Rule 3: "after 48h, OR as soon as the next game is closer than
+    // that" — a short week (e.g. a Thursday game) can put the next
+    // kickoff under 48h away before the prior final's own hold would
+    // have expired; either condition flips the tile over.
+    const nextGameIsSoon = nextKickoffMs !== null && nextKickoffMs - Date.now() < FINAL_HOLD_MS;
+
+    const showFinal = lastFinal
+      ? Date.now() < gameEndMs(lastFinal) + FINAL_HOLD_MS && !nextGameIsSoon
+      : false;
+
+    if (showFinal) {
+      // Rule 2: show the result for 48h after the game ends.
+      const home = lastFinal.competitors?.find((c) => c.homeAway === 'home');
+      const away = lastFinal.competitors?.find((c) => c.homeAway === 'away');
       const { value: resultValue, opponent } = formatResult(home, away, abbr);
       value = resultValue;
       subtitle = `Final vs ${opponent || '?'} • ${record}`;
       state = 'neutral';
-    } else {
-      value = formatNextGame(event?.date) || record;
-      subtitle = `${away?.team?.abbreviation} @ ${home?.team?.abbreviation}, ${status?.shortDetail || 'scheduled'} • ${record}`;
+    } else if (nextGame) {
+      // Rule 3 (and rule 4's bye-week/off-season case when a future game
+      // is still on the schedule): opponent, home/away, day and local time.
+      const home = nextGame.competitors?.find((c) => c.homeAway === 'home');
+      const away = nextGame.competitors?.find((c) => c.homeAway === 'away');
+      value = formatNextGameValue(nextGame, abbr);
+      subtitle = `${away?.team?.abbreviation} @ ${home?.team?.abbreviation}, ${nextGame.status?.type?.shortDetail || 'scheduled'} • ${record}`;
       state = 'neutral';
-    }
-  } else {
-    // No upcoming game in the team-summary endpoint's nextEvent — ticket
-    // AC (Nexus 4ea60fad): "shows the next game or last score ... never
-    // blank". Fall back to the most recently completed game from the
-    // team's schedule rather than leaving this reading "no game" forever
-    // during a bye week or the off-season. A failed/empty fallback just
-    // keeps the "no upcoming game found" wording above — not worth
-    // failing the whole poll over a secondary lookup.
-    try {
-      const schedRes = await fetch(
-        `https://site.api.espn.com/apis/site/v2/sports/${sport}/teams/${encodeURIComponent(team)}/schedule`,
-      );
-      if (schedRes.ok) {
-        const sched = await schedRes.json();
-        const completed = (sched.events || []).filter(
-          (e) => e.competitions?.[0]?.status?.type?.state === 'post',
-        );
-        const lastComp = completed[completed.length - 1]?.competitions?.[0];
-        if (lastComp) {
-          const home = lastComp.competitors?.find((c) => c.homeAway === 'home');
-          const away = lastComp.competitors?.find((c) => c.homeAway === 'away');
-          const { value: resultValue, opponent } = formatResult(home, away, abbr);
-          value = resultValue;
-          subtitle = `Final vs ${opponent || '?'} • ${record}`;
-        }
-      }
-    } catch {
-      // keep the "no upcoming game found" fallback set above
+    } else {
+      // Rule 4: nothing scheduled at all (end of season) — the record.
+      value = record;
+      subtitle = 'no upcoming game found';
+      state = 'neutral';
     }
   }
 
