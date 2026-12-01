@@ -669,7 +669,7 @@ document.getElementById('discover-btn').addEventListener('click', async () => {
   }
   document.getElementById('badge-host').value = results[0].host;
   document.getElementById('badge-port').value = results[0].port;
-  resultEl.textContent = `Found ${results[0].host}:${results[0].port} — paste the token from its portal and click Pair.`;
+  resultEl.textContent = `Found ${results[0].host}:${results[0].port} — enter the 6-digit code shown on the badge (Cards > Pair) and click Pair.`;
 });
 
 document.getElementById('ota-check-btn').addEventListener('click', async () => {

@@ -353,6 +353,16 @@ export async function changeWifi(host, port, ssid, password) {
     }
     return { ok: true };
   } catch (e) {
+    // Nexus 4c522109 hardware verify: firmware ≤2.4.9 calls WiFi.begin()
+    // inside the /wifi handler, so the link drops before its 202 is sent —
+    // the request WAS accepted, the reply just never arrives. A timeout
+    // (abort) after the request went out is therefore "unconfirmed", not
+    // "failed": hand back to the caller to poll /wifi-status, which is the
+    // real source of truth. A connect-level error (refused/unreachable)
+    // means the request never landed and stays a hard failure.
+    if (e.name === 'AbortError') {
+      return { ok: true, unconfirmed: true };
+    }
     return { ok: false, reason: `Could not reach ${host}:${port} — ${e.message}` };
   } finally {
     clearTimeout(timer);

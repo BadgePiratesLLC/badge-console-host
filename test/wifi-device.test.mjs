@@ -60,6 +60,14 @@ function fakeBadge({ deviceToken = 'test-token-123', deviceName = 'Desk Console 
       if (req.method === 'POST' && req.url === '/wifi') {
         if (wifiBehavior === 'busy') { res.writeHead(429, { 'Content-Type': 'text/plain' }); res.end('busy'); return; }
         if (wifiBehavior === 'no-rollback-target') { res.writeHead(409, { 'Content-Type': 'text/plain' }); res.end('no fallback'); return; }
+        if (wifiBehavior === 'swallow-ack') {
+          // What real firmware ≤2.4.9 does (Nexus 4c522109 hardware verify,
+          // 3/3 on Kevin's unit): accepts the change, drops its link before
+          // the 202 goes out. The host sees nothing until its own timeout.
+          wifiState = 'connecting';
+          setTimeout(() => { wifiState = 'rolled_back'; }, 20);
+          return;
+        }
         wifiState = 'connecting';
         res.writeHead(202, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'connecting' }));
@@ -221,6 +229,37 @@ test('POST /api/wifi surfaces the badge\'s 409 (no rollback target) as a clean e
   assert.equal(res.status, 502);
   const body = await res.json();
   assert.match(body.error, /no known-good network/);
+});
+
+test('POST /api/wifi treats a badge that accepted but never acked (link dropped) as unconfirmed 202, not a failure', async (t) => {
+  const { badge, base } = await pairedHost(t, { wifiBehavior: 'swallow-ack' }, 48292);
+  const res = await fetch(`${base}/api/wifi`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ssid: 'NoSuchNetwork', password: 'x' }),
+  });
+  assert.equal(res.status, 202);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.unconfirmed, true);
+  assert.ok(badge.requests.some((r) => r.method === 'POST' && r.url === '/wifi'), 'request must have reached the badge');
+  const status = await (await fetch(`${base}/api/wifi-status`)).json();
+  assert.equal(status.state, 'rolled_back');
+});
+
+test('POST /api/wifi to an unreachable badge is still a hard failure', async (t) => {
+  const { base } = await pairedHost(t, {}, 48293);
+  // Re-point the paired config at a port nothing listens on.
+  const { updateConfig } = await import('../src/config-store.mjs');
+  updateConfig((cfg) => { cfg.badge.port = 1; });
+  const res = await fetch(`${base}/api/wifi`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ssid: 'NewNetwork', password: 'x' }),
+  });
+  assert.equal(res.status, 502);
+  const body = await res.json();
+  assert.match(body.error, /Could not reach/);
 });
 
 test('POST /api/wifi without an ssid is a clean 400', async (t) => {
