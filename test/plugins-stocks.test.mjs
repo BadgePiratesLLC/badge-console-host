@@ -336,3 +336,27 @@ test('addCardValue rejects a symbol already tracked, case-insensitively', () => 
 test('addCardValue rejects a blank value', () => {
   assert.throws(() => addCardValue({ symbols: 'AAPL' }, '   '), /enter a ticker/i);
 });
+
+// Nexus 3647aa92 (PR10/PR11 backlog): the never-explicitly-saved AAPL
+// default card must be editable/removable, and removing the last real
+// symbol must leave zero cards, not silently resurrect the default.
+
+test('editCardValue can rebind the never-saved default AAPL card', () => {
+  const next = editCardValue({}, 'stocks-aapl', 'tsla');
+  assert.equal(next.symbols, 'TSLA');
+});
+
+test('removeCardValue can remove the never-saved default AAPL card', () => {
+  const next = removeCardValue({}, 'stocks-aapl');
+  assert.equal(next.symbols, '');
+});
+
+test('removeCardValue leaving zero symbols stays empty, does not reset to AAPL', async () => {
+  await withMockFetch(
+    async () => { throw new Error('should not fetch when there are no symbols'); },
+    async () => {
+      const result = await pollStocks({ settings: { symbols: '' }, getSecret: async () => null });
+      assert.deepEqual(result.cards, []);
+    },
+  );
+});

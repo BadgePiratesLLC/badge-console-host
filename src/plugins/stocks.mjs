@@ -67,13 +67,17 @@ export function _resetCacheForTests() {
 }
 
 function parseSymbols(settings) {
+  // Nexus 3647aa92 (PR10/PR11): settings.symbols is only ever '' when
+  // removeCardValue() explicitly emptied it (the buyer deleted their last
+  // stock) — nullish settings/settings.symbols is the "never configured"
+  // case and still wants the AAPL default. Collapsing an explicit '' back
+  // to ['AAPL'] made "delete my last stock" silently re-add AAPL.
   const raw = settings?.symbols ?? settings?.symbol ?? 'AAPL';
-  const symbols = String(raw)
+  return String(raw)
     .split(',')
     .map((s) => s.trim().toUpperCase())
     .filter(Boolean)
     .slice(0, 3);
-  return symbols.length ? symbols : ['AAPL'];
 }
 
 // NYSE/Nasdaq regular session, 9:30-16:00 America/New_York, Mon-Fri.
@@ -226,11 +230,20 @@ function buildCard(symbol, quote, { open, stale, order }) {
 // plugin's slots. Same index-into-the-comma-joined-string mechanics as
 // the Feeds page's renderSymbolListSetting (app.js) — one storage format,
 // edited from two surfaces.
-function findSymbolIndex(settings, cardId) {
-  const symbols = String(settings?.symbols ?? settings?.symbol ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+// Nexus 3647aa92 (PR10/PR11): edit/remove key off what's actually on
+// screen, which is parseSymbols()'s AAPL-defaulted list (a card built
+// from the never-explicitly-saved default otherwise has no slot here to
+// find, so tap-to-edit/delete on it 404s) — but "+ Add" (addCardValue
+// below) must NOT see that phantom default, or adding AAPL to a truly
+// empty config would wrongly collide with it. Same reindex, different
+// starting list.
+function findSymbolIndex(settings, cardId, { useDefault = true } = {}) {
+  const symbols = useDefault
+    ? parseSymbols(settings)
+    : String(settings?.symbols ?? settings?.symbol ?? '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
   const idx = symbols.findIndex((s) => `stocks-${s.toLowerCase()}` === cardId);
   return { symbols, idx };
 }
@@ -258,7 +271,7 @@ export function removeCardValue(settings, cardId) {
 // rejects a symbol already tracked instead of silently duplicating it
 // (two tiles racing to update the same quote would just be confusing).
 export function addCardValue(settings, value) {
-  const { symbols } = findSymbolIndex(settings, '');
+  const { symbols } = findSymbolIndex(settings, '', { useDefault: false });
   const cleaned = String(value || '').trim().toUpperCase();
   if (!cleaned) throw new Error('Enter a ticker symbol.');
   if (symbols.length >= 3) throw new Error('Already have 3 stock symbols (max) — remove one first.');
@@ -268,6 +281,10 @@ export function addCardValue(settings, value) {
 
 export async function poll(ctx) {
   const symbols = parseSymbols(ctx.settings);
+  // Nexus 3647aa92 (PR10/PR11): zero symbols is a legitimate "buyer
+  // deleted their last stock" state now, not a fetch failure — must not
+  // fall into the cards.length===0 error-throw path below.
+  if (symbols.length === 0) return { cards: [] };
   const apiKey = await ctx.getSecret('finnhub-api-key');
   const open = isMarketOpen();
   const now = Date.now();
