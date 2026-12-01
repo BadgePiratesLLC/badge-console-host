@@ -1,0 +1,51 @@
+name: Codex P1 Gate
+
+# Nexus 827e1791: a Codex P1 on QACode_27 PR #38 named the exact OTA
+# watchdog bug that later boot-looped Kevin's desk console, unread, before
+# merge. This check fails loud when any chatgpt-codex-connector[bot] P1
+# review comment on the PR has zero replies (FIXED / WON'T FIX / FILED,
+# from anyone) -- "merged" must never again mean "answered". See
+# runbooks/agents/dinesh-codex-review-gate.md in agent-repo.
+#
+# Logic lives inline (not as a reusable action) so this file has no
+# cross-repo dependency; keep it in sync with agent-repo's
+# ops/codex_review_gate.mjs if the matching rule ever changes.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  codex-p1-gate:
+    # Public repo, so a free-tier hosted runner is fine (same as ci.yml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fail if any Codex P1 finding is unanswered
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENTS_FILE: /tmp/codex_review_gate_comments_${{ github.run_id }}.json
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$PR_NUMBER/comments" --paginate > "$COMMENTS_FILE"
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const comments = JSON.parse(readFileSync(process.env.COMMENTS_FILE, "utf8"));
+            const repliedTo = new Set(comments.map(c => c.in_reply_to_id).filter(id => id != null));
+            const isP1 = c => c.user && c.user.login === "chatgpt-codex-connector[bot]" && c.in_reply_to_id == null && /!\[P1\s*Badge\]/i.test(c.body || "");
+            const p1s = comments.filter(isP1);
+            const unanswered = p1s.filter(c => !repliedTo.has(c.id));
+            if (unanswered.length) {
+              console.error(`::error::${unanswered.length}/${p1s.length} Codex P1 finding(s) on this PR have no reply. Reply FIXED / WONT FIX / FILED on each thread before merging: ${unanswered.map(c => c.html_url).join(", ")}`);
+              process.exit(1);
+            }
+            console.log(`No unanswered Codex P1 findings (${p1s.length} P1 total).`);
+          '
+          rm -f "$COMMENTS_FILE"
