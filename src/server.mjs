@@ -553,6 +553,10 @@ async function handleApi(req, res, pathname) {
       log.error(`Wi-Fi change request for ${cfg.badge.host}:${cfg.badge.port} (ssid "${body.ssid}") failed: ${result.reason}`);
       return sendJson(res, 502, { ok: false, error: result.reason });
     }
+    if (result.unconfirmed) {
+      log.info(`Wi-Fi change sent to ${cfg.badge.host}:${cfg.badge.port} (ssid "${body.ssid}"); badge dropped the link before acking, polling /wifi-status for the outcome.`);
+      return sendJson(res, 202, { ok: true, unconfirmed: true });
+    }
     log.info(`Wi-Fi change requested for ${cfg.badge.host}:${cfg.badge.port}: trying ssid "${body.ssid}".`);
     return sendJson(res, 202, { ok: true });
   }
