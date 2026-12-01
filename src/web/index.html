@@ -32,6 +32,37 @@
   <div id="pair-result" class="result"></div>
 </section>
 
+<section id="device-section" style="display:none">
+  <h2>1b. Device</h2>
+  <p class="tagline">Devices &gt; rename, and Devices &gt; Change Wi-Fi (Nexus 4c522109) — only a buyer who knows the badge's current network can reach this far; if the old network is gone entirely, use Settings &gt; Wi-Fi &gt; "Set up Wi-Fi again" on the badge itself instead.</p>
+
+  <div class="row">
+    <label>Name <input id="device-name-input" type="text" maxlength="32"></label>
+    <button id="device-rename-btn">Rename</button>
+  </div>
+  <div id="device-rename-result" class="result"></div>
+
+  <div class="row">
+    <label>New Wi-Fi network (SSID) <input id="wifi-ssid-input" type="text" maxlength="32"></label>
+    <label>Password <input id="wifi-password-input" type="password" maxlength="64"></label>
+    <button id="wifi-change-btn">Change Wi-Fi</button>
+  </div>
+  <div id="wifi-change-result" class="result"></div>
+
+  <div class="row">
+    <button id="factory-reset-btn" class="danger">Factory reset</button>
+  </div>
+  <div id="factory-reset-confirm" style="display:none">
+    <p class="status-line warn">This erases Wi-Fi, the device name, pairing, and all cards, then restarts the badge into first-run setup. This can't be undone.</p>
+    <div class="row">
+      <label>Type the device's current name to confirm <input id="factory-reset-confirm-input" type="text"></label>
+      <button id="factory-reset-confirm-btn" class="danger" disabled>Confirm factory reset</button>
+      <button id="factory-reset-cancel-btn">Cancel</button>
+    </div>
+  </div>
+  <div id="factory-reset-result" class="result"></div>
+</section>
+
 <section id="cards-section">
   <h2>2. Your cards — in console order</h2>
   <p class="tagline">Exactly what's on the badge right now, top to bottom. Move a card up/down, remove it, or add a new one — changes push to the badge immediately, no reboot.</p>

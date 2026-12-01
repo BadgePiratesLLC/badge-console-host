@@ -37,12 +37,33 @@ async function loadState() {
   renderHaOverlap(state.haOverlap || []);
   if (state.badge.paired) {
     loadOtaStatus();
+    document.getElementById('device-section').style.display = '';
+    loadDevice();
   } else {
     document.getElementById('badge-ota-actions').style.display = 'none';
     document.getElementById('badge-ota-status').textContent = '';
+    document.getElementById('device-section').style.display = 'none';
   }
   loadSelfUpdateStatus();
   loadCards();
+}
+
+// Nexus 4c522109: device name + Wi-Fi change + factory reset. Only shown
+// once paired — a known host/port/token is what every one of these calls
+// needs.
+let currentDeviceName = '';
+
+async function loadDevice() {
+  try {
+    const info = await api('/api/device');
+    currentDeviceName = info.name || '';
+    const input = document.getElementById('device-name-input');
+    // Don't clobber a name the buyer is mid-typing into the field.
+    if (document.activeElement !== input) input.value = currentDeviceName;
+  } catch {
+    // Badge briefly unreachable — leave whatever was last loaded showing
+    // rather than blank it out (same reasoning as loadOtaStatus()).
+  }
 }
 
 // Nexus a82205d6: the card list is read straight off the badge's own GET
@@ -686,6 +707,125 @@ document.getElementById('ota-update-btn').addEventListener('click', async () => 
     btn.disabled = false;
     // Give a restart time to actually finish before re-polling status.
     setTimeout(loadOtaStatus, 10000);
+  }
+});
+
+document.getElementById('device-rename-btn').addEventListener('click', async () => {
+  const name = document.getElementById('device-name-input').value.trim();
+  const resultEl = document.getElementById('device-rename-result');
+  if (!name) { resultEl.textContent = 'Name cannot be empty.'; return; }
+  resultEl.textContent = 'Renaming…';
+  try {
+    await api('/api/device', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+    resultEl.textContent = 'Renamed.';
+    loadDevice();
+  } catch (e) {
+    resultEl.textContent = `Failed: ${e.message}`;
+  }
+});
+
+// Nexus 4c522109 section A1: kick off the badge's own async connect/
+// rollback, then poll /api/wifi-status until it resolves one way or the
+// other (the badge replied before it even started trying, so there's
+// nothing to await on the POST itself — see badge-client.mjs's
+// changeWifi()). The password field is cleared the instant it's sent,
+// win or lose — it's never kept around in the DOM longer than the
+// request that needed it.
+document.getElementById('wifi-change-btn').addEventListener('click', async () => {
+  // Nexus 4c522109 (Codex review finding): sent verbatim, not trimmed — an
+  // SSID with a leading/trailing space is a different network than its
+  // trimmed form, so trimming here would have the badge try (and roll
+  // back from) a network the user never typed. .trim() is only for the
+  // emptiness check below.
+  const ssid = document.getElementById('wifi-ssid-input').value;
+  const passwordInput = document.getElementById('wifi-password-input');
+  const password = passwordInput.value;
+  const resultEl = document.getElementById('wifi-change-result');
+  if (!ssid.trim()) { resultEl.textContent = 'SSID cannot be empty.'; return; }
+
+  const btn = document.getElementById('wifi-change-btn');
+  btn.disabled = true;
+  resultEl.textContent = `Telling the badge to try "${ssid}"…`;
+  resultEl.className = 'result';
+  try {
+    await api('/api/wifi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ssid, password }) });
+  } catch (e) {
+    resultEl.textContent = `Failed: ${e.message}`;
+    btn.disabled = false;
+    return;
+  } finally {
+    passwordInput.value = '';
+  }
+
+  resultEl.textContent = `Badge is trying "${ssid}" — it will roll back automatically if it can't join within ~30s. Waiting…`;
+
+  // The badge may end up on a different network than this host entirely —
+  // a poll here can legitimately start failing partway through (connection
+  // refused/reset) the moment it switches away. That's not an error to
+  // alarm on; it just means this host can no longer reach it directly and
+  // mDNS re-discovery (Devices &gt; Find on network) is the next step.
+  const deadline = Date.now() + 40000;
+  let lastState = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const status = await api('/api/wifi-status');
+      lastState = status.state;
+      if (status.state === 'connected') {
+        resultEl.textContent = `Connected to "${status.currentSsid}".`;
+        resultEl.className = 'result ok';
+        btn.disabled = false;
+        loadState();
+        return;
+      }
+      if (status.state === 'rolled_back') {
+        resultEl.textContent = `Could not join "${ssid}" — rolled back to "${status.currentSsid}".`;
+        resultEl.className = 'result warn';
+        btn.disabled = false;
+        return;
+      }
+    } catch {
+      // Likely mid-switch — this host may be on the old network while the
+      // badge is now on the new one (or vice versa). Keep polling; the
+      // deadline below is what actually gives up.
+    }
+  }
+  resultEl.textContent = lastState === 'connecting'
+    ? `Still waiting on the badge after 40s — if it switched to "${ssid}" and this computer is on a different network now, use Devices &gt; Find on network (mDNS) to re-pair at its new address.`
+    : `Lost contact with the badge while it changed networks — if "${ssid}" is on a different network than this computer, use Devices &gt; Find on network (mDNS) above once you're on it too.`;
+  resultEl.className = 'result warn';
+  btn.disabled = false;
+});
+
+document.getElementById('factory-reset-btn').addEventListener('click', () => {
+  document.getElementById('factory-reset-confirm').style.display = '';
+  document.getElementById('factory-reset-confirm-input').value = '';
+  document.getElementById('factory-reset-confirm-btn').disabled = true;
+});
+
+document.getElementById('factory-reset-cancel-btn').addEventListener('click', () => {
+  document.getElementById('factory-reset-confirm').style.display = 'none';
+});
+
+document.getElementById('factory-reset-confirm-input').addEventListener('input', (e) => {
+  document.getElementById('factory-reset-confirm-btn').disabled = e.target.value !== currentDeviceName;
+});
+
+document.getElementById('factory-reset-confirm-btn').addEventListener('click', async () => {
+  const resultEl = document.getElementById('factory-reset-result');
+  const btn = document.getElementById('factory-reset-confirm-btn');
+  btn.disabled = true;
+  resultEl.textContent = 'Resetting — the badge is erasing its settings and will restart into first-run setup…';
+  try {
+    await api('/api/factory-reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: true }) });
+    resultEl.textContent = 'Done. The badge has returned to first-run setup — pair it again once it\'s back on your Wi-Fi.';
+    resultEl.className = 'result ok';
+    document.getElementById('factory-reset-confirm').style.display = 'none';
+    loadState();
+  } catch (e) {
+    resultEl.textContent = `Failed: ${e.message}`;
+    resultEl.className = 'result warn';
+    btn.disabled = false;
   }
 });
 

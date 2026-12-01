@@ -7,6 +7,7 @@ h2 { margin-top: 0; font-size: 1.1rem; }
 label { display: flex; flex-direction: column; font-size: 0.8rem; gap: 0.2rem; }
 input { padding: 0.3rem 0.4rem; font-size: 0.95rem; }
 button { padding: 0.4rem 0.8rem; cursor: pointer; }
+button.danger { color: #cf222e; border-color: #cf222e; }
 .status-line { font-size: 0.9rem; margin-bottom: 0.5rem; }
 .status-line.ok { color: #1a7f37; }
 .status-line.warn { color: #9a6700; }
