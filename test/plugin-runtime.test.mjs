@@ -13,7 +13,7 @@ const { PluginRuntime } = await import('../src/plugin-runtime.mjs');
 const { updateConfig, resetConfigCacheForTests } = await import('../src/config-store.mjs');
 const { setBadgeToken } = await import('../src/badge-client.mjs');
 
-function fakePlugin({ id, cards, shouldThrow }) {
+function fakePlugin({ id, cards, shouldThrow, cardIdPrefixes }) {
   return {
     id,
     label: id,
@@ -21,6 +21,7 @@ function fakePlugin({ id, cards, shouldThrow }) {
     minIntervalSeconds: 1,
     credentialsSchema: [],
     settingsSchema: [],
+    ...(cardIdPrefixes ? { cardIdPrefixes } : {}),
     async poll() {
       if (shouldThrow) throw new Error(`${id} deliberately failed`);
       return { cards };
@@ -712,6 +713,34 @@ test('reconcileOrphans() leaves an id alone when it does not match any registere
   await runtime.reconcileOrphans();
 
   assert.deepEqual(badge.received, []);
+});
+
+test('reconcileOrphans() evicts an HA card whose id does not share the plugin\'s own id prefix (Nexus 3647aa92, PR18)', async (t) => {
+  // The homeassistant plugin's id is 'homeassistant' but its card ids are
+  // 'ha-state-*'/'ha-action-*' — a plain `${p.id}-` prefix check never
+  // matches those, so these cards went un-reconciled forever. The plugin
+  // declares cardIdPrefixes to fix the mismatch.
+  resetConfigCacheForTests();
+  await setBadgeToken('test-token-reconcile-ha');
+  const badge = fakeBadgeServerWithCards([{ id: 'ha-action-light_officeb', title: 'stale' }]);
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+    updateConfig((cfg) => { cfg.badge.host = ''; cfg.badge.port = 80; });
+  });
+  updateConfig((cfg) => {
+    cfg.badge.host = '127.0.0.1';
+    cfg.badge.port = badge.server.address().port;
+  });
+
+  const ha = fakePlugin({ id: 'homeassistant', cards: [], cardIdPrefixes: ['ha-state-', 'ha-action-'] });
+  const runtime = new PluginRuntime([ha]);
+  await runtime.reconcileOrphans();
+
+  assert.deepEqual(badge.getCards(), []);
+  const removal = badge.received.flat().find((c) => c.id === 'ha-action-light_officeb');
+  assert.ok(removal, `expected the orphan HA id to be removed: ${JSON.stringify(badge.received)}`);
 });
 
 test('reschedule only arms timers for enabled feeds, respecting minIntervalSeconds', async () => {

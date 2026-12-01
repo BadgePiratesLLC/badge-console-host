@@ -13,6 +13,10 @@ export const label = 'Home Assistant';
 export const description = 'One state card from a sensor/entity, and one optional button card that calls an HA service.';
 export const defaultIntervalSeconds = 60;
 export const minIntervalSeconds = 15;
+// Card ids are `ha-state-*`/`ha-action-*`, not `${id}-*` like every other
+// plugin — orphan reconciliation (plugin-runtime.mjs) needs this to
+// recognize this plugin's own cards (Nexus 3647aa92, PR18).
+export const cardIdPrefixes = ['ha-state-', 'ha-action-'];
 export const credentialsSchema = [
   {
     account: 'token',
