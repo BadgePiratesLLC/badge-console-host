@@ -322,7 +322,9 @@ export class PluginRuntime {
         : false;
       if (ownerPlugin && ownerEnabled) continue; // that plugin's own first poll will settle it
 
-      const matchesHostPrefix = [...this.plugins.values()].some((p) => id.startsWith(`${p.id}-`));
+      const matchesHostPrefix = [...this.plugins.values()].some((p) =>
+        (p.cardIdPrefixes || [`${p.id}-`]).some((prefix) => id.startsWith(prefix)),
+      );
       if (matchesHostPrefix) orphans.push(id);
     }
     if (orphans.length === 0) return;
