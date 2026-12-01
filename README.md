@@ -7,7 +7,11 @@ sold assembled + preloaded with the stand). The badge itself is a dumb
 renderer — it stores and displays small generic "cards" and nothing else.
 This program runs on the buyer's own computer, owns every credential and
 every provider quirk, polls whichever feeds they turn on, and pushes cards
-to the badge over the local network.
+to the badge over the local network. The badge's own firmware lives in the
+companion
+[badge-desk-console-firmware](https://github.com/BadgePiratesLLC/badge-desk-console-firmware)
+repo — see that repo if you're flashing or modifying the badge itself
+rather than the desktop app.
 
 Nexus 3a6a69b5. Depends on the card schema (Nexus 7c9c1a15, QACode_27
 `docs/CardSchema.md`), which has landed.
