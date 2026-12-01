@@ -32,6 +32,13 @@ const FINAL_HOLD_MS = 48 * 60 * 60 * 1000;
 // guard in case ESPN ever adds one, not something currently observed.
 const DEFAULT_GAME_DURATION_MS = 4 * 60 * 60 * 1000;
 
+// Firmware's CardStore::Card::value is a fixed char[16] (CardStore.h
+// VALUE_LEN) — CardApp.cpp strncpy()s into it with no ellipsis, so
+// anything past 15 chars is silently dropped mid-word (confirmed live on
+// GAMINGCRAP, Nexus 32b94558: a 12-hour "Thu 7:15 PM @ LAR" came back from
+// the badge as "Thu 7:15 PM @ L"). The host has to fit this, not the badge.
+const CARD_VALUE_MAX_LEN = 15;
+
 function gameEndMs(comp) {
   const kickoffMs = new Date(comp.date).getTime();
   const explicit = comp.endDate || comp.status?.type?.completedDate;
@@ -42,19 +49,21 @@ function gameEndMs(comp) {
   return kickoffMs + DEFAULT_GAME_DURATION_MS;
 }
 
-// "2026-11-29T18:00Z" -> "Sun 12:00 PM" — day abbreviation + 12-hour local
+// "2026-11-29T18:00Z" -> "Sun 18:00" — day abbreviation + 24-hour local
 // clock time (the console's own local time, same as every other call
-// site here uses getHours()/getMinutes() for), matching the mockup's
-// "Sun 12:00 PM vs DEN" next-game format.
+// site here uses getHours()/getMinutes() for). The ticket's own mockup
+// example ("Sun 12:00 PM vs DEN") is a 12-hour clock, but that format's
+// variable-width hour plus " PM" suffix doesn't fit CARD_VALUE_MAX_LEN once
+// "vs"/"@" and a 3-letter opponent are added — confirmed live, it overflows
+// by 2-4 chars depending on opponent code. 24-hour time is fixed-width
+// (always "HH:MM") and buys back exactly the room needed.
 function formatDayTime(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const hours24 = d.getHours();
-  const ampm = hours24 >= 12 ? 'PM' : 'AM';
-  const hours12 = hours24 % 12 || 12;
+  const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${days[d.getDay()]} ${hours12}:${mm} ${ampm}`;
+  return `${days[d.getDay()]} ${hh}:${mm}`;
 }
 
 // Picks our side out of a completed game's two competitors by abbreviation
@@ -73,15 +82,19 @@ function formatResult(home, away, abbr) {
   return { value: `${letter} ${usScore}-${oppScore}`, opponent: opp?.team?.abbreviation };
 }
 
-// "Sun 12:00 PM vs DEN" (home) / "Sun 12:00 PM @ DEN" (away) — Nexus
-// 32b94558 item 3: opponent, home/away, day and local time.
+// "Sun 18:00 vsDEN" (home) / "Sun 18:00 @DEN" (away) — Nexus 32b94558 item
+// 3: opponent, home/away, day and local time. No space between the
+// marker and the opponent (every char counts against CARD_VALUE_MAX_LEN);
+// the trailing .slice() is a hard backstop for an abbreviation ESPN ships
+// longer than the usual 2-3 chars — better a clean cut here, tested, than
+// the firmware's own silent mid-word truncation.
 function formatNextGameValue(comp, abbr) {
   const home = comp.competitors?.find((c) => c.homeAway === 'home');
   const away = comp.competitors?.find((c) => c.homeAway === 'away');
   const isHome = home?.team?.abbreviation === abbr;
   const opponent = (isHome ? away : home)?.team?.abbreviation || '?';
   const when = formatDayTime(comp.date) || 'TBD';
-  return `${when} ${isHome ? 'vs' : '@'} ${opponent}`;
+  return `${when} ${isHome ? 'vs' : '@'}${opponent}`.slice(0, CARD_VALUE_MAX_LEN);
 }
 
 // Nexus 05eaf268: single-slot feed (one team at a time, via the Feeds
