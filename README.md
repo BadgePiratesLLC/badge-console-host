@@ -292,3 +292,7 @@ npm start        # runs the config page at http://127.0.0.1:4173
 ```
 
 Zero npm dependencies by design — see `docs/DECISIONS.md`.
+
+## License
+
+MIT — see `LICENSE`. Copyright Badge Pirates LLC.
