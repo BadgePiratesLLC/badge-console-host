@@ -119,6 +119,71 @@ test('anthropic plugin sums usage + cost into the two expected cards on success'
   );
 });
 
+test('anthropic plugin defaults to this-month period (local midnight on the 1st), not UTC', async () => {
+  const now = new Date();
+  const expectedStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  let seenStartingAt;
+  await withMockFetch(
+    async (url) => {
+      const u = new URL(String(url));
+      seenStartingAt = u.searchParams.get('starting_at');
+      return jsonResponse(200, { data: [] });
+    },
+    async () => {
+      const result = await pollAnthropic({ settings: {}, getSecret: async () => 'a-key' });
+      assert.equal(result.cards.find((c) => c.id === 'anthropic-spend').subtitle, 'this month');
+      assert.equal(result.cards.find((c) => c.id === 'anthropic-tokens').subtitle, 'this month');
+    },
+  );
+  assert.equal(seenStartingAt, expectedStart.toISOString());
+});
+
+test('anthropic plugin honors settings.period === "today" (local midnight today, not UTC)', async () => {
+  const now = new Date();
+  const expectedStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let seenStartingAt;
+  await withMockFetch(
+    async (url) => {
+      const u = new URL(String(url));
+      seenStartingAt = u.searchParams.get('starting_at');
+      return jsonResponse(200, { data: [] });
+    },
+    async () => {
+      const result = await pollAnthropic({ settings: { period: 'today' }, getSecret: async () => 'a-key' });
+      assert.equal(result.cards.find((c) => c.id === 'anthropic-spend').subtitle, 'today');
+    },
+  );
+  assert.equal(seenStartingAt, expectedStart.toISOString());
+});
+
+test('anthropic plugin pages through has_more/next_page instead of stopping at page 1', async () => {
+  await withMockFetch(
+    async (url) => {
+      const u = new URL(String(url));
+      const page = u.searchParams.get('page');
+      if (u.pathname.includes('usage_report/messages')) {
+        if (!page) {
+          return jsonResponse(200, {
+            data: [{ results: [{ uncached_input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 0 }] }],
+            has_more: true,
+            next_page: 'cursor-2',
+          });
+        }
+        assert.equal(page, 'cursor-2');
+        return jsonResponse(200, {
+          data: [{ results: [{ uncached_input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 0 }] }],
+          has_more: false,
+        });
+      }
+      return jsonResponse(200, { data: [] });
+    },
+    async () => {
+      const result = await pollAnthropic({ settings: {}, getSecret: async () => 'a-key' });
+      assert.equal(result.cards.find((c) => c.id === 'anthropic-tokens').value, 105);
+    },
+  );
+});
+
 // --- OpenAI ---
 
 test('openai plugin throws a clear error when no key is stored, and never calls the API', async () => {
@@ -198,6 +263,71 @@ test('openai plugin sums usage + costs into the two expected cards on success', 
       assert.equal(spend.value, '4.00');
       assert.equal(spend.unit, '$');
       assert.equal(tokens.value, 255);
+    },
+  );
+});
+
+test('openai plugin defaults to this-month period (local midnight on the 1st), not UTC', async () => {
+  const now = new Date();
+  const expectedStart = Math.floor(new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000);
+  let seenStartTime;
+  await withMockFetch(
+    async (url) => {
+      const u = new URL(String(url));
+      seenStartTime = u.searchParams.get('start_time');
+      return jsonResponse(200, { data: [] });
+    },
+    async () => {
+      const result = await pollOpenAI({ settings: {}, getSecret: async () => 'a-key' });
+      assert.equal(result.cards.find((c) => c.id === 'openai-spend').subtitle, 'this month');
+      assert.equal(result.cards.find((c) => c.id === 'openai-tokens').subtitle, 'this month');
+    },
+  );
+  assert.equal(seenStartTime, String(expectedStart));
+});
+
+test('openai plugin honors settings.period === "today" (local midnight today, not UTC)', async () => {
+  const now = new Date();
+  const expectedStart = Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000);
+  let seenStartTime;
+  await withMockFetch(
+    async (url) => {
+      const u = new URL(String(url));
+      seenStartTime = u.searchParams.get('start_time');
+      return jsonResponse(200, { data: [] });
+    },
+    async () => {
+      const result = await pollOpenAI({ settings: { period: 'today' }, getSecret: async () => 'a-key' });
+      assert.equal(result.cards.find((c) => c.id === 'openai-spend').subtitle, 'today');
+    },
+  );
+  assert.equal(seenStartTime, String(expectedStart));
+});
+
+test('openai plugin pages through has_more/next_page instead of stopping at page 1', async () => {
+  await withMockFetch(
+    async (url) => {
+      const u = new URL(String(url));
+      const page = u.searchParams.get('page');
+      if (u.pathname.includes('/costs')) {
+        if (!page) {
+          return jsonResponse(200, {
+            data: [{ results: [{ amount: { value: 1 } }] }],
+            has_more: true,
+            next_page: 'cursor-2',
+          });
+        }
+        assert.equal(page, 'cursor-2');
+        return jsonResponse(200, {
+          data: [{ results: [{ amount: { value: 2.5 } }] }],
+          has_more: false,
+        });
+      }
+      return jsonResponse(200, { data: [] });
+    },
+    async () => {
+      const result = await pollOpenAI({ settings: {}, getSecret: async () => 'a-key' });
+      assert.equal(result.cards.find((c) => c.id === 'openai-spend').value, '3.50');
     },
   );
 });

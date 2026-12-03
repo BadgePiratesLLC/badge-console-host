@@ -6,10 +6,15 @@
 // API. Flagging this the same way the firmware's card-schema commit
 // flagged its own untested paths, rather than silently shipping unverified
 // request code as if it were proven.
+//
+// Nexus 39f41004: same UTC-midnight and no-pagination bugs as openai.mjs
+// — see that file's matching header comment and periodStart()/
+// fetchAllBuckets() for the reasoning, mirrored here as periodRange()/
+// fetchAllBuckets().
 
 export const id = 'anthropic';
 export const label = 'Anthropic usage';
-export const description = 'Token usage and spend today, via the Anthropic Admin API.';
+export const description = 'Token usage and spend for the selected period, via the Anthropic Admin API.';
 export const defaultIntervalSeconds = 300;
 export const minIntervalSeconds = 60;
 export const credentialsSchema = [
@@ -20,15 +25,38 @@ export const credentialsSchema = [
     required: true,
   },
 ];
-export const settingsSchema = [];
+export const settingsSchema = [
+  {
+    key: 'period',
+    label: 'Period',
+    type: 'select',
+    options: [
+      { value: 'today', label: 'Today' },
+      { value: 'month', label: 'This month' },
+    ],
+    default: 'month',
+  },
+];
 
 const API_BASE = 'https://api.anthropic.com/v1';
 const API_VERSION = '2023-06-01';
 
-function todayUtcRange() {
+// Nexus 39f41004: Date.UTC() pinned "today" to UTC midnight (6pm/5pm
+// Central). getFullYear/getMonth/getDate (no UTC variant) read the host's
+// local calendar instead, so "today" and "the 1st of this month" land on
+// the host's own midnight.
+function periodRange(settings) {
+  const period = settings?.period === 'today' ? 'today' : 'month';
   const now = new Date();
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  return { startingAt: start.toISOString(), endingAt: now.toISOString() };
+  const start = period === 'today'
+    ? new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    : new Date(now.getFullYear(), now.getMonth(), 1);
+  return {
+    period,
+    startingAt: start.toISOString(),
+    endingAt: now.toISOString(),
+    subtitle: period === 'today' ? 'today' : 'this month',
+  };
 }
 
 async function fetchJson(url, apiKey) {
@@ -48,26 +76,42 @@ async function fetchJson(url, apiKey) {
   return res.json();
 }
 
+// Nexus 39f41004: see openai.mjs's fetchAllBuckets — same has_more/
+// next_page pagination gap, same fix.
+async function fetchAllBuckets(baseUrl, params, apiKey) {
+  const buckets = [];
+  let page;
+  for (;;) {
+    const qp = new URLSearchParams(params);
+    if (page) qp.set('page', page);
+    const body = await fetchJson(`${baseUrl}?${qp}`, apiKey);
+    buckets.push(...(body.data || []));
+    if (!body.has_more || !body.next_page) break;
+    page = body.next_page;
+  }
+  return buckets;
+}
+
 export async function poll(ctx) {
   const apiKey = await ctx.getSecret('anthropic-admin-key');
   if (!apiKey) throw new Error('No Anthropic Admin API key stored yet — add one on the Feeds page.');
 
-  const { startingAt, endingAt } = todayUtcRange();
-  const params = new URLSearchParams({ starting_at: startingAt, ending_at: endingAt, bucket_width: '1d' });
+  const { startingAt, endingAt, subtitle } = periodRange(ctx.settings);
+  const params = { starting_at: startingAt, ending_at: endingAt, bucket_width: '1d', limit: '31' };
 
-  const [usage, cost] = await Promise.all([
-    fetchJson(`${API_BASE}/organizations/usage_report/messages?${params}`, apiKey),
-    fetchJson(`${API_BASE}/organizations/cost_report?${params}`, apiKey),
+  const [usageBuckets, costBuckets] = await Promise.all([
+    fetchAllBuckets(`${API_BASE}/organizations/usage_report/messages`, params, apiKey),
+    fetchAllBuckets(`${API_BASE}/organizations/cost_report`, params, apiKey),
   ]);
 
   let totalTokens = 0;
-  for (const bucket of usage.data || []) {
+  for (const bucket of usageBuckets) {
     for (const row of bucket.results || []) {
       totalTokens += (row.uncached_input_tokens || 0) + (row.output_tokens || 0) + (row.cache_read_input_tokens || 0);
     }
   }
   let spendUsd = 0;
-  for (const bucket of cost.data || []) {
+  for (const bucket of costBuckets) {
     for (const row of bucket.results || []) {
       spendUsd += Number(row.amount?.value || row.amount || 0);
     }
@@ -81,7 +125,7 @@ export async function poll(ctx) {
         title: 'Anthropic',
         value: spendUsd.toFixed(2),
         unit: '$',
-        subtitle: 'spend today',
+        subtitle,
         state: 'neutral',
         icon: 'anthropic',
         color: '#CC785C',
@@ -98,7 +142,7 @@ export async function poll(ctx) {
         title: 'Anthropic',
         value: totalTokens,
         unit: ' tok',
-        subtitle: 'today',
+        subtitle,
         state: 'neutral',
         icon: 'anthropic',
         color: '#CC785C',

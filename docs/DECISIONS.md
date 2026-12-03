@@ -217,6 +217,29 @@ for either provider was available in this dev environment to check that.
 If a real key becomes available, that's the next thing to run against it,
 not the error-handling contract (which is now proven).
 
+**2026-12-02 update (Nexus 39f41004):** Kevin reported the OpenAI card
+looked wrong every evening — `startOfTodayUnix()`/`todayUtcRange()` pinned
+"today" to UTC midnight, which in Central time (UTC-6, UTC-5 in summer)
+only rolls over at 6pm/5pm local, so most evenings the card was showing
+just the last hour or two of spend. Fixed in both plugins by reading the
+host's *local* calendar (`getFullYear()`/`getMonth()`/`getDate()`, no UTC
+variant) instead of UTC, and added a `period` setting (`today` / `this
+month`, default `this month`) so the card can show month-to-date spend —
+which is also what fixes the undercounting: a month's worth of
+`bucket_width=1d` buckets exceeds one page, and the old code never
+checked `has_more`/`next_page`, so it silently dropped everything past
+page 1. Both plugins now page through to the end. Separately, the OpenAI
+token card only ever queried `/usage/completions` — embeddings, images,
+audio, and responses/realtime usage are not in that count. Rather than
+guess at those endpoints' response shapes with no live key to check
+against, the token card stays completions-only and the plugin's
+`description` (shown on the Feeds page) says so explicitly; the $ card
+(via `/costs`, which is org-wide across services) is the one that should
+match the OpenAI dashboard's month-to-date total. **Still not proven
+against a live key** — same caveat as the rest of this section; see Nexus
+39f41004 for the live-key comparison and GAMINGCRAP install, both of
+which need Kevin's own session.
+
 ## Button cards: a second, LAN-bound listener instead of reusing the config server
 
 Nexus 7c9c1a15's 2026-11-21 scope addition ("button cards that CONTROL
