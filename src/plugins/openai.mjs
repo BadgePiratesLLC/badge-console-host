@@ -3,10 +3,21 @@
 // Same caveat as anthropic.mjs: request shape follows OpenAI's documented
 // /v1/organization/usage and /v1/organization/costs endpoints, untested
 // against a live key in this repo's dev environment.
+//
+// Nexus 39f41004: the $ card only ever summed /usage/completions-shaped
+// cost rows into one bucket at UTC midnight and never paged past the
+// first response, so it undercounted both which hours counted as "today"
+// (see periodStart() below) and which days counted within a month. The
+// token card only ever queries /usage/completions, so embeddings, image,
+// audio, and responses/realtime usage are not in that count — the $ card
+// (via /costs, which is org-wide across services) is the one to trust for
+// total spend; the token card is deliberately labelled completions-only
+// below rather than guessing at the other endpoints' response shapes with
+// no live key to verify them against.
 
 export const id = 'openai';
 export const label = 'OpenAI usage';
-export const description = 'Token usage and spend today, via the OpenAI organization Usage/Costs API.';
+export const description = 'Spend for the selected period (all services) and completions token usage (other usage types, e.g. embeddings/images/audio, are not counted), via the OpenAI organization Usage/Costs API.';
 export const defaultIntervalSeconds = 300;
 export const minIntervalSeconds = 60;
 export const credentialsSchema = [
@@ -17,7 +28,18 @@ export const credentialsSchema = [
     required: true,
   },
 ];
-export const settingsSchema = [];
+export const settingsSchema = [
+  {
+    key: 'period',
+    label: 'Period',
+    type: 'select',
+    options: [
+      { value: 'today', label: 'Today' },
+      { value: 'month', label: 'This month' },
+    ],
+    default: 'month',
+  },
+];
 
 const API_BASE = 'https://api.openai.com/v1/organization';
 
@@ -33,32 +55,65 @@ async function fetchJson(url, apiKey) {
   return res.json();
 }
 
-function startOfTodayUnix() {
+// Nexus 39f41004: Date.UTC() pinned "today" to UTC midnight — in Central
+// time that's 6pm (5pm during DST), so every evening the card reset to
+// showing only the last hour or two of spend. getFullYear/getMonth/
+// getDate (no UTC variant) read the *host's* local calendar instead, so
+// "today" and "the 1st of this month" both land on the host's own
+// midnight, matching what the OpenAI dashboard calls "today"/"this month"
+// for a buyer looking at the same wall clock.
+function periodStart(settings) {
+  const period = settings?.period === 'today' ? 'today' : 'month';
   const now = new Date();
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  return Math.floor(start.getTime() / 1000);
+  const start = period === 'today'
+    ? new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    : new Date(now.getFullYear(), now.getMonth(), 1);
+  return {
+    period,
+    startUnix: Math.floor(start.getTime() / 1000),
+    subtitle: period === 'today' ? 'today' : 'this month',
+  };
+}
+
+// Nexus 39f41004: /usage/completions and /costs both page their bucket
+// results (has_more/next_page) — a month at bucket_width=1d is up to 31
+// buckets, more than a single unpaginated page returns, so the old code
+// silently undercounted every month-length query. limit=31 keeps this to
+// one page most of the time; the has_more loop covers it either way.
+async function fetchAllBuckets(baseUrl, params, apiKey) {
+  const buckets = [];
+  let page;
+  for (;;) {
+    const qp = new URLSearchParams(params);
+    if (page) qp.set('page', page);
+    const body = await fetchJson(`${baseUrl}?${qp}`, apiKey);
+    buckets.push(...(body.data || []));
+    if (!body.has_more || !body.next_page) break;
+    page = body.next_page;
+  }
+  return buckets;
 }
 
 export async function poll(ctx) {
   const apiKey = await ctx.getSecret('openai-admin-key');
   if (!apiKey) throw new Error('No OpenAI Admin API key stored yet — add one on the Feeds page.');
 
-  const startTime = startOfTodayUnix();
-  const params = new URLSearchParams({ start_time: String(startTime), bucket_width: '1d' });
+  const { startUnix, subtitle } = periodStart(ctx.settings);
+  const params = { start_time: String(startUnix), bucket_width: '1d', limit: '31' };
 
-  const [usage, costs] = await Promise.all([
-    fetchJson(`${API_BASE}/usage/completions?${params}`, apiKey),
-    fetchJson(`${API_BASE}/costs?${params}`, apiKey),
+  const [usageBuckets, costBuckets] = await Promise.all([
+    fetchAllBuckets(`${API_BASE}/usage/completions`, params, apiKey),
+    fetchAllBuckets(`${API_BASE}/costs`, params, apiKey),
   ]);
 
   let totalTokens = 0;
-  for (const bucket of usage.data || []) {
+  for (const bucket of usageBuckets) {
     for (const row of bucket.results || []) {
       totalTokens += (row.input_tokens || 0) + (row.output_tokens || 0);
     }
   }
   let spendUsd = 0;
-  for (const bucket of costs.data || []) {
+  for (const bucket of costBuckets) {
     for (const row of bucket.results || []) {
       spendUsd += Number(row.amount?.value || 0);
     }
@@ -79,7 +134,7 @@ export async function poll(ctx) {
         title: 'OpenAI $',
         value: spendUsd.toFixed(2),
         unit: '$',
-        subtitle: 'spend today',
+        subtitle,
         state: 'neutral',
         icon: 'openai',
         color: '#10A37F',
@@ -92,7 +147,7 @@ export async function poll(ctx) {
         title: 'OpenAI Tokens',
         value: totalTokens,
         unit: ' tok',
-        subtitle: 'today',
+        subtitle,
         state: 'neutral',
         icon: 'openai',
         color: '#10A37F',

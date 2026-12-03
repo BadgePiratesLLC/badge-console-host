@@ -93,8 +93,8 @@ never downloads or replaces itself automatically (`src/self-update-check.mjs`).
 
 | Feed | Needs a key | Notes |
 |---|---|---|
-| Anthropic | yes (Admin API key) | usage + spend today |
-| OpenAI | yes (Admin API key) | usage + spend today |
+| Anthropic | yes (Admin API key) | usage + spend, period setting: today or this month (default) |
+| OpenAI | yes (Admin API key) | spend (all services) + completions-only token count, period setting: today or this month (default) |
 | OpenClaw | no | reads this machine's own local invocation log |
 | Stocks | no (Stooq/Yahoo); optional Finnhub key to use that instead | up to 3 symbols, each its own tile |
 | Sports | no | one followed team, via ESPN's public scoreboard API |
@@ -256,7 +256,12 @@ this README's "install" section is now actually reachable by a buyer.
   *shape* still just follows each provider's documented Usage/Costs API and
   has never round-tripped against a live account — if either provider's
   actual JSON differs from the docs, the success path could misparse
-  without necessarily throwing.
+  without necessarily throwing. Includes the Nexus 39f41004 period-setting
+  (today/this month, host-local midnight instead of UTC) and has_more/
+  next_page pagination fix — the pagination cursor shape (`page` request
+  param, `has_more`/`next_page` response fields) is mocked per each
+  provider's docs, same unverified-against-a-live-key caveat as the rest of
+  this bullet.
 - mDNS badge discovery — the client is real and packet-tested
   (`test/mdns.test.mjs`), but inert until the badge firmware advertises a
   service (it doesn't yet; typed-IP pairing is the path that works today).

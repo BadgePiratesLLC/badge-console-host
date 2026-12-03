@@ -251,9 +251,10 @@ function renderAddCardForm(plugin) {
     if (setting.type === 'stock-symbols') continue; // stocks starts empty, add its first symbol after enabling below
     const row = document.createElement('div');
     row.className = 'row';
-    row.innerHTML = `<label>${setting.label} <input type="text" value="${setting.default || ''}" data-key="${setting.key}"></label>`;
-    row.querySelector('input').addEventListener('change', (e) => { settings[setting.key] = e.target.value; });
-    settings[setting.key] = setting.default || '';
+    const initial = setting.default || '';
+    row.innerHTML = `<label>${setting.label} ${settingFieldMarkup(setting, initial)}</label>`;
+    row.querySelector('[data-key]').addEventListener('change', (e) => { settings[setting.key] = e.target.value; });
+    settings[setting.key] = initial;
     detail.appendChild(row);
   }
 
@@ -427,6 +428,21 @@ function pillFor(feed) {
   if (feed.status.lastError) return { text: 'error', cls: 'err' };
   if (feed.status.lastSuccess) return { text: 'ok', cls: 'ok' };
   return { text: 'pending', cls: 'off' };
+}
+
+// Nexus 39f41004: a settingsSchema field can be a fixed set of choices
+// (e.g. openai/anthropic's "Period") instead of free text — 'select'
+// renders a dropdown of setting.options, same data-key convention as the
+// plain text input so both add-card and feed-settings callers can keep
+// using one generic `[data-key]` change listener either way.
+function settingFieldMarkup(setting, value) {
+  if (setting.type === 'select') {
+    const opts = setting.options
+      .map((o) => `<option value="${o.value}" ${o.value === value ? 'selected' : ''}>${o.label}</option>`)
+      .join('');
+    return `<select data-key="${setting.key}">${opts}</select>`;
+  }
+  return `<input type="text" value="${value}" data-key="${setting.key}">`;
 }
 
 // One input per configured symbol, not one comma-list field — editing a
@@ -610,8 +626,8 @@ function renderFeed(feed, sortedFeeds, index) {
     const row = document.createElement('div');
     row.className = 'row';
     const val = feed.config.settings?.[setting.key] ?? setting.default ?? '';
-    row.innerHTML = `<label>${setting.label} <input type="text" value="${val}" data-key="${setting.key}"></label>`;
-    row.querySelector('input').addEventListener('change', async (e) => {
+    row.innerHTML = `<label>${setting.label} ${settingFieldMarkup(setting, val)}</label>`;
+    row.querySelector('[data-key]').addEventListener('change', async (e) => {
       await api(`/api/feeds/${feed.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: { [setting.key]: e.target.value } }) });
     });
     body.appendChild(row);
