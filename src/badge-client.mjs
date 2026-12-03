@@ -5,6 +5,7 @@
 // lives on this side.
 
 import { getSecret, setSecret } from './credential-store.mjs';
+import { log } from './logger.mjs';
 
 const SERVICE = 'badge-console-host';
 const TOKEN_ACCOUNT = 'badge-token';
@@ -15,6 +16,22 @@ export async function getBadgeToken() {
 
 export async function setBadgeToken(token) {
   return setSecret(SERVICE, TOKEN_ACCOUNT, token);
+}
+
+// Nexus bd61df20: a settings change fires an immediate re-poll of every
+// enabled feed at once (plugin-runtime.mjs reschedule()'s "fire once
+// immediately"), and each poll that gets cards talks to the badge on its
+// own. The badge's own HTTP server only really handles one request at a
+// time, so a pile of concurrent pushes — plus the buyer's own GET / in a
+// browser — raced each other into "This operation was aborted" / "fetch
+// failed". Route every outbound request to the badge through one FIFO
+// queue so only one is ever in flight, no matter how many plugins (or
+// handlers) asked at once.
+let badgeQueue = Promise.resolve();
+function enqueueBadgeRequest(fn) {
+  const result = badgeQueue.then(fn, fn);
+  badgeQueue = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 function badgeUrl(host, port, pathname) {
@@ -28,7 +45,11 @@ function badgeUrl(host, port, pathname) {
  * flow) decide what that means for their own status reporting; this
  * function's only job is the HTTP round trip.
  */
-export async function pushCards(host, port, cards, { timeoutMs = 5000, actionPort } = {}) {
+export async function pushCards(host, port, cards, opts = {}) {
+  return enqueueBadgeRequest(() => pushCardsNow(host, port, cards, opts));
+}
+
+async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort } = {}) {
   const token = await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
@@ -57,13 +78,48 @@ export async function pushCards(host, port, cards, { timeoutMs = 5000, actionPor
 }
 
 /**
+ * POST a set of explicit `{ id, remove: true }` cards, retrying on
+ * failure (Nexus bd61df20). Before this, a removal push that lost the
+ * scramble above (serialized now, but the badge can still legitimately
+ * reject/timeout a request once in a while) just silently never landed —
+ * the "remove this card" result the buyer already saw a 200 for in the
+ * UI, not reflected on the badge, until a human (Jared, manually, with
+ * 25s gaps) noticed and retried by hand. One retry after a short backoff
+ * covers the transient case without turning a genuinely dead badge into
+ * an infinite loop; every attempt (and the final give-up) is logged so a
+ * removal that still doesn't land has a paper trail instead of silence.
+ */
+export async function pushCardRemovals(host, port, ids, { actionPort, retries = 2, retryDelayMs = 1000 } = {}) {
+  const cards = ids.map((id) => ({ id, remove: true }));
+  let lastErr;
+  for (let attempt = 1; attempt <= retries + 1; attempt++) {
+    try {
+      const result = await pushCards(host, port, cards, { actionPort });
+      if (attempt > 1) {
+        log.info(`card removal for id(s) ${ids.join(', ')} succeeded on retry ${attempt - 1}.`);
+      }
+      return result;
+    } catch (e) {
+      lastErr = e;
+      log.error(`card removal push failed (attempt ${attempt}/${retries + 1}) for id(s) ${ids.join(', ')}: ${e.message}`);
+      if (attempt <= retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+  throw lastErr;
+}
+
+/**
  * GET the badge's own card snapshot (Nexus 831d8e1a). Unauthenticated on
  * the badge's side (same reasoning as the layout page — see
  * UsageServer.cpp's handleCardsGet) and used here only to reconcile this
  * host's idea of what it owns against what the badge is actually holding,
  * never to render anything a buyer sees.
  */
-export async function getCards(host, port, { timeoutMs = 5000 } = {}) {
+export async function getCards(host, port, opts = {}) {
+  return enqueueBadgeRequest(() => getCardsNow(host, port, opts));
+}
+
+async function getCardsNow(host, port, { timeoutMs = 5000 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -83,7 +139,11 @@ export async function getCards(host, port, { timeoutMs = 5000 } = {}) {
  * when the same entity is double-watched by both paths (see server.mjs's
  * /api/state haOverlap field).
  */
-export async function getHaStatus(host, port, { timeoutMs = 4000 } = {}) {
+export async function getHaStatus(host, port, opts = {}) {
+  return enqueueBadgeRequest(() => getHaStatusNow(host, port, opts));
+}
+
+async function getHaStatusNow(host, port, { timeoutMs = 4000 } = {}) {
   const token = await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
@@ -107,7 +167,11 @@ export async function getHaStatus(host, port, { timeoutMs = 4000 } = {}) {
  * /api/cards/reorder already takes from the browser; server.mjs splits out
  * just the HA-direct subset before calling this.
  */
-export async function reorderHaEntities(host, port, moves, { timeoutMs = 5000 } = {}) {
+export async function reorderHaEntities(host, port, moves, opts = {}) {
+  return enqueueBadgeRequest(() => reorderHaEntitiesNow(host, port, moves, opts));
+}
+
+async function reorderHaEntitiesNow(host, port, moves, { timeoutMs = 5000 } = {}) {
   const token = await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
@@ -133,7 +197,11 @@ export async function reorderHaEntities(host, port, moves, { timeoutMs = 5000 } 
  * /ha-config body with, which is exactly why the badge exposes this as a
  * standalone route instead of requiring a full reconfigure.
  */
-export async function removeHaEntity(host, port, id, { timeoutMs = 5000 } = {}) {
+export async function removeHaEntity(host, port, id, opts = {}) {
+  return enqueueBadgeRequest(() => removeHaEntityNow(host, port, id, opts));
+}
+
+async function removeHaEntityNow(host, port, id, { timeoutMs = 5000 } = {}) {
   const token = await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
@@ -159,7 +227,11 @@ export async function removeHaEntity(host, port, id, { timeoutMs = 5000 } = {}) 
  * token-gated the same way /cards is. Shape: { currentVersion,
  * availableVersion: string|null, checking: boolean }.
  */
-export async function getOtaStatus(host, port, { timeoutMs = 4000 } = {}) {
+export async function getOtaStatus(host, port, opts = {}) {
+  return enqueueBadgeRequest(() => getOtaStatusNow(host, port, opts));
+}
+
+async function getOtaStatusNow(host, port, { timeoutMs = 4000 } = {}) {
   const token = await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
@@ -182,7 +254,11 @@ export async function getOtaStatus(host, port, { timeoutMs = 4000 } = {}) {
  * badge's side; the result shows up on the NEXT getOtaStatus() call, not
  * in this one's response.
  */
-export async function checkBadgeForUpdate(host, port, { timeoutMs = 5000 } = {}) {
+export async function checkBadgeForUpdate(host, port, opts = {}) {
+  return enqueueBadgeRequest(() => checkBadgeForUpdateNow(host, port, opts));
+}
+
+async function checkBadgeForUpdateNow(host, port, { timeoutMs = 5000 } = {}) {
   const token = await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
@@ -235,20 +311,30 @@ export async function triggerBadgeUpdate(host, port, {
   const previous = before.currentVersion ?? null;
 
   let restarted = false;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(badgeUrl(host, port, '/ota-update'), {
-      method: 'POST',
-      headers: { 'X-Auth-Token': token },
-      signal: controller.signal,
+    // Queued like every other badge request (Nexus bd61df20) — the badge
+    // is about to be busy flashing anyway, so letting a scheduled feed
+    // push jump in front of/alongside this just adds another doomed
+    // request to the pile.
+    await enqueueBadgeRequest(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(badgeUrl(host, port, '/ota-update'), {
+          method: 'POST',
+          headers: { 'X-Auth-Token': token },
+          signal: controller.signal,
+        });
+        const text = await res.text().catch(() => '');
+        if (!res.ok) {
+          let reason = text;
+          try { reason = JSON.parse(text).error || text; } catch { /* non-JSON body, use as-is */ }
+          throw new Error(reason || `Badge rejected /ota-update (HTTP ${res.status})`);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     });
-    const text = await res.text().catch(() => '');
-    if (!res.ok) {
-      let reason = text;
-      try { reason = JSON.parse(text).error || text; } catch { /* non-JSON body, use as-is */ }
-      throw new Error(reason || `Badge rejected /ota-update (HTTP ${res.status})`);
-    }
   } catch (e) {
     // A real failure the badge told us about explicitly (the `!res.ok`
     // branch above) is a plain Error, so rethrow it. AbortError (our
@@ -257,8 +343,6 @@ export async function triggerBadgeUpdate(host, port, {
     // *candidate* success until the version check below confirms it.
     if (!(e.name === 'AbortError' || e instanceof TypeError)) throw e;
     restarted = true;
-  } finally {
-    clearTimeout(timer);
   }
 
   const deadline = Date.now() + verifyTimeoutMs;

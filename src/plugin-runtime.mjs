@@ -53,7 +53,7 @@
 // support the add flow.
 
 import { getSecret } from './credential-store.mjs';
-import { pushCards, getCards } from './badge-client.mjs';
+import { pushCards, pushCardRemovals, getCards } from './badge-client.mjs';
 import { loadConfig, getFeedConfig, updateConfig } from './config-store.mjs';
 import { log } from './logger.mjs';
 
@@ -232,15 +232,10 @@ export class PluginRuntime {
 
     if (!cfg.badge.host) return;
     try {
-      await pushCards(
-        cfg.badge.host,
-        cfg.badge.port,
-        staleIds.map((id) => ({ id, remove: true })),
-        { actionPort: this.actionPort },
-      );
+      await pushCardRemovals(cfg.badge.host, cfg.badge.port, staleIds, { actionPort: this.actionPort });
       log.info(`[${pluginId}] removed stale card id(s): ${staleIds.join(', ')}`);
     } catch (e) {
-      log.error(`[${pluginId}] failed to remove stale card id(s) ${staleIds.join(', ')}: ${e.message}`);
+      log.error(`[${pluginId}] gave up removing stale card id(s) ${staleIds.join(', ')}: ${e.message}`);
     }
   }
 
@@ -273,15 +268,10 @@ export class PluginRuntime {
     const cfg = loadConfig();
     if (!cfg.badge.host) return;
     try {
-      await pushCards(
-        cfg.badge.host,
-        cfg.badge.port,
-        owned.map((id) => ({ id, remove: true })),
-        { actionPort: this.actionPort },
-      );
+      await pushCardRemovals(cfg.badge.host, cfg.badge.port, owned, { actionPort: this.actionPort });
       log.info(`[${pluginId}] feed disabled — removed card id(s): ${owned.join(', ')}`);
     } catch (e) {
-      log.error(`[${pluginId}] failed to remove card id(s) on feed disable: ${e.message}`);
+      log.error(`[${pluginId}] gave up removing card id(s) on feed disable: ${e.message}`);
     }
   }
 
@@ -337,15 +327,10 @@ export class PluginRuntime {
       }
     });
     try {
-      await pushCards(
-        cfg.badge.host,
-        cfg.badge.port,
-        orphans.map((id) => ({ id, remove: true })),
-        { actionPort: this.actionPort },
-      );
+      await pushCardRemovals(cfg.badge.host, cfg.badge.port, orphans, { actionPort: this.actionPort });
       log.info(`startup reconcile: removed orphan card id(s): ${orphans.join(', ')}`);
     } catch (e) {
-      log.error(`startup reconcile: failed to remove orphan id(s) ${orphans.join(', ')}: ${e.message}`);
+      log.error(`startup reconcile: gave up removing orphan id(s) ${orphans.join(', ')}: ${e.message}`);
     }
   }
 
