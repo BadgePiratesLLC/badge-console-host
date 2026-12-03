@@ -18,7 +18,7 @@ import { setScratchHome } from './_helpers.mjs';
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bch-badge-client-test-'));
 setScratchHome(scratch);
 
-const { setBadgeToken, pushCards, pushCardRemovals } = await import('../src/badge-client.mjs');
+const { setBadgeToken, pushCards, pushCardRemovals, __test__ } = await import('../src/badge-client.mjs');
 const { LOG_PATH } = await import('../src/paths.mjs');
 
 function trackingBadgeServer({ failFirstN = 0 } = {}) {
@@ -111,4 +111,47 @@ test('pushCardRemovals() gives up after exhausting retries and logs every attemp
   const logContents = fs.readFileSync(LOG_PATH, 'utf8');
   assert.match(logContents, /card removal push failed \(attempt 1\/2\) for id\(s\) ha-card-2/);
   assert.match(logContents, /card removal push failed \(attempt 2\/2\) for id\(s\) ha-card-2/);
+});
+
+test('pushCardRemovals() does not let a stale retry delete a card that was legitimately re-pushed during its backoff (Codex P2)', async (t) => {
+  await setBadgeToken('test-token-supersede');
+  const badge = trackingBadgeServer({ failFirstN: 1 }); // only the removal's first attempt drops
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+  });
+  const port = badge.server.address().port;
+
+  // A long retryDelayMs leaves a wide window after the first (failing)
+  // attempt during which the test can race a real live push in — the
+  // same shape as evictFeed() queuing a removal while reschedule() (a
+  // feed re-enabled a moment later) pushes the same card id again for
+  // real.
+  const removalPromise = pushCardRemovals('127.0.0.1', port, ['supersede-1'], { retryDelayMs: 200 });
+  await new Promise((resolve) => setTimeout(resolve, 60)); // let attempt 1 fail first
+  await pushCards('127.0.0.1', port, [{ id: 'supersede-1', title: 'fresh' }]);
+  await removalPromise;
+
+  assert.equal(badge.getRequestCount(), 2, 'the retry should have been skipped once the id was superseded, not sent to the badge');
+  assert.equal(badge.received.length, 1, 'only the live push should have actually landed');
+  const landed = badge.received[0].find((c) => c.id === 'supersede-1');
+  assert.ok(landed);
+  assert.notEqual(landed.remove, true, 'the live push must be the last word, not a stale removal');
+
+  const logContents = fs.readFileSync(LOG_PATH, 'utf8');
+  assert.match(logContents, /card removal for id "supersede-1" skipped — a newer live push landed/);
+});
+
+test('a request that has already waited past the queue backlog deadline fails fast without touching the network', async () => {
+  const { enqueueBadgeRequest } = __test__;
+  let secondTaskRan = false;
+  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 60)));
+  const backlogged = enqueueBadgeRequest(
+    () => { secondTaskRan = true; return 'should never get here'; },
+    { maxQueueWaitMs: 10 },
+  );
+  await blocker;
+  await assert.rejects(backlogged, /queue backlog/);
+  assert.equal(secondTaskRan, false, 'a request past its deadline must not fire the actual request at all');
 });

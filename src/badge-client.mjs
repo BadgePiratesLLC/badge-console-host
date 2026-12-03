@@ -27,9 +27,29 @@ export async function setBadgeToken(token) {
 // failed". Route every outbound request to the badge through one FIFO
 // queue so only one is ever in flight, no matter how many plugins (or
 // handlers) asked at once.
+//
+// Codex review on the PR for this (bd61df20): the browser's own `GET /`
+// loop (app.js's loadState(), every 10s — /ha-status + /ota-status +
+// /cards) can enqueue work faster than a genuinely unreachable badge
+// drains it, since each queued call still pays its own timeoutMs before
+// failing. A request that has already waited past maxQueueWaitMs is
+// almost certainly stale by the time its turn comes up, so skip the
+// network call entirely and fail it fast instead — that keeps the queue
+// draining at "reject immediately" speed during an outage instead of
+// "wait out a 4-5s timeout per queued item," and callers see a clear
+// backlog error rather than a late, meaningless success/failure.
+const DEFAULT_MAX_QUEUE_WAIT_MS = 20000;
 let badgeQueue = Promise.resolve();
-function enqueueBadgeRequest(fn) {
-  const result = badgeQueue.then(fn, fn);
+function enqueueBadgeRequest(fn, { maxQueueWaitMs = DEFAULT_MAX_QUEUE_WAIT_MS } = {}) {
+  const enqueuedAt = Date.now();
+  const run = () => {
+    const waitedMs = Date.now() - enqueuedAt;
+    if (waitedMs > maxQueueWaitMs) {
+      throw new Error(`Badge request queue backlog — waited ${Math.round(waitedMs / 1000)}s for a turn (limit ${Math.round(maxQueueWaitMs / 1000)}s); the badge is probably unreachable.`);
+    }
+    return fn();
+  };
+  const result = badgeQueue.then(run, run);
   badgeQueue = result.then(() => undefined, () => undefined);
   return result;
 }
@@ -71,11 +91,20 @@ async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort } 
     if (!res.ok) {
       throw new Error(`Badge rejected push (HTTP ${res.status}): ${text.slice(0, 200)}`);
     }
+    // Nexus bd61df20 (Codex P2): recorded on every successful LIVE push
+    // (never a removal push itself) so pushCardRemovals() below can tell
+    // a card that's genuinely gone from one that came back for real while
+    // a removal retry was still in its backoff.
+    for (const c of cards) {
+      if (c && c.id && !c.remove) lastLivePushAt.set(c.id, Date.now());
+    }
     return { ok: true, status: res.status, body: text };
   } finally {
     clearTimeout(timer);
   }
 }
+
+const lastLivePushAt = new Map(); // cardId -> Date.now() of its last non-removal push
 
 /**
  * POST a set of explicit `{ id, remove: true }` cards, retrying on
@@ -88,22 +117,52 @@ async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort } 
  * covers the transient case without turning a genuinely dead badge into
  * an infinite loop; every attempt (and the final give-up) is logged so a
  * removal that still doesn't land has a paper trail instead of silence.
+ *
+ * Codex P2 on the same PR: a feed disabled then re-enabled before a
+ * removal's retry fires (evictFeed() queues the removal, reschedule()
+ * re-pushes the same id) must not let the stale retry delete the card
+ * that just came back for real. Before each attempt, drop any id that's
+ * been live-pushed since this removal was first requested — the card
+ * clearly isn't stale anymore, regardless of why the earlier attempt
+ * failed.
  */
 export async function pushCardRemovals(host, port, ids, { actionPort, retries = 2, retryDelayMs = 1000 } = {}) {
-  const cards = ids.map((id) => ({ id, remove: true }));
+  const requestedAt = Date.now();
+  let pending = [...ids];
   let lastErr;
   for (let attempt = 1; attempt <= retries + 1; attempt++) {
-    try {
-      const result = await pushCards(host, port, cards, { actionPort });
-      if (attempt > 1) {
-        log.info(`card removal for id(s) ${ids.join(', ')} succeeded on retry ${attempt - 1}.`);
-      }
-      return result;
-    } catch (e) {
+    // The supersede check runs INSIDE the queued task, not before
+    // enqueueing it — the whole point is to see whatever the most recent
+    // live push did, and the queue's FIFO ordering is what guarantees any
+    // live push enqueued earlier has already landed by the time this
+    // attempt actually gets its turn. Checking before enqueueing would
+    // leave the exact race Codex flagged: a live push that slips in
+    // between the check and this attempt's turn on the wire.
+    const result = await enqueueBadgeRequest(() => {
+      pending = pending.filter((id) => {
+        const pushedAt = lastLivePushAt.get(id);
+        const supersededByNewerPush = pushedAt && pushedAt >= requestedAt;
+        if (supersededByNewerPush) {
+          log.info(`card removal for id "${id}" skipped — a newer live push landed before this retry's turn.`);
+        }
+        return !supersededByNewerPush;
+      });
+      if (pending.length === 0) return { ok: true, status: 200, body: '', skipped: true };
+      return pushCardsNow(host, port, pending.map((id) => ({ id, remove: true })), { actionPort });
+    }).catch((e) => {
       lastErr = e;
-      log.error(`card removal push failed (attempt ${attempt}/${retries + 1}) for id(s) ${ids.join(', ')}: ${e.message}`);
+      return null;
+    });
+    if (result === null) {
+      log.error(`card removal push failed (attempt ${attempt}/${retries + 1}) for id(s) ${pending.join(', ')}: ${lastErr.message}`);
       if (attempt <= retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      continue;
     }
+    if (result.skipped) return result;
+    if (attempt > 1) {
+      log.info(`card removal for id(s) ${pending.join(', ')} succeeded on retry ${attempt - 1}.`);
+    }
+    return result;
   }
   throw lastErr;
 }
@@ -556,3 +615,8 @@ export async function factoryReset(host, port, { timeoutMs = 5000 } = {}) {
     clearTimeout(timer);
   }
 }
+
+// Test-only escape hatch so test/badge-client.test.mjs can exercise the
+// queue's enqueue-time backlog deadline directly, with a short
+// maxQueueWaitMs, instead of waiting out the real 20s default.
+export const __test__ = { enqueueBadgeRequest };
