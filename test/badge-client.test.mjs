@@ -155,3 +155,56 @@ test('a request that has already waited past the queue backlog deadline fails fa
   await assert.rejects(backlogged, /queue backlog/);
   assert.equal(secondTaskRan, false, 'a request past its deadline must not fire the actual request at all');
 });
+
+test('the backlog error blames the queue, not the badge, once a call made after this one was enqueued has already succeeded (Nexus 4e6950de)', async () => {
+  const { enqueueBadgeRequest } = __test__;
+  // A quick call enqueued and resolved AFTER `backlogged` was enqueued —
+  // proof the badge was reachable the whole time `backlogged` was waiting.
+  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 30)));
+  const backlogged = enqueueBadgeRequest(() => 'should never get here', { maxQueueWaitMs: 10 });
+  const quickSuccess = enqueueBadgeRequest(() => 'ok');
+  await blocker;
+  await quickSuccess;
+  await assert.rejects(backlogged, /queue backlog, not a dead badge/);
+});
+
+test('the backlog error still blames the badge when the preceding queued call also failed', async () => {
+  const { enqueueBadgeRequest, resetBacklogTrackingForTests } = __test__;
+  resetBacklogTrackingForTests();
+  const blocker = enqueueBadgeRequest(() => new Promise((_, reject) => {
+    setTimeout(() => reject(new Error('badge unreachable')), 60);
+  }));
+  const backlogged = enqueueBadgeRequest(
+    () => { throw new Error('should never run'); },
+    { maxQueueWaitMs: 10 },
+  );
+  await assert.rejects(blocker);
+  await assert.rejects(backlogged, /badge is probably unreachable/);
+});
+
+test('exemptFromBacklog:true runs the queued task even past the deadline, instead of fast-failing it', async () => {
+  const { enqueueBadgeRequest } = __test__;
+  let ran = false;
+  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 30)));
+  const exempt = enqueueBadgeRequest(() => { ran = true; return 'landed'; }, { maxQueueWaitMs: 10, exemptFromBacklog: true });
+  await blocker;
+  const result = await exempt;
+  assert.equal(ran, true, 'an exempt task must run even though it waited past maxQueueWaitMs');
+  assert.equal(result, 'landed');
+});
+
+test('pushCardRemovals() uses exemptFromBacklog, so its removal is not dropped by a prior burst\'s backlog deadline (Nexus 4e6950de)', async () => {
+  await setBadgeToken('test-token-removal-exempt');
+  const badge = trackingBadgeServer();
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  const port = badge.server.address().port;
+  try {
+    const result = await pushCardRemovals('127.0.0.1', port, ['exempt-card'], { retries: 0 });
+    assert.equal(result.ok, true);
+    const removal = badge.received.flat().find((c) => c.id === 'exempt-card');
+    assert.ok(removal, 'the removal landed on the badge');
+  } finally {
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+  }
+});

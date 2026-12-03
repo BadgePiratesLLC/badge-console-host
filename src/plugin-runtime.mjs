@@ -59,11 +59,22 @@ import { log } from './logger.mjs';
 
 const SERVICE = 'badge-console-host';
 
+// Nexus 4e6950de: a settings-change burst (several POST /api/feeds/* in a
+// few seconds, e.g. toggling multiple feeds in the app) used to call
+// reschedule() once per POST, and reschedule() re-armed and immediately
+// re-polled EVERY enabled feed each time — 4 POSTs against 4 feeds queued
+// 16 pushes, not 4. Coalesce: a targeted reschedule(pluginId) only touches
+// that one feed's timer, and its immediate poll is debounced so a burst of
+// changes to the same feed inside this window fires exactly one poll, not
+// one per change.
+const RESCHEDULE_DEBOUNCE_MS = 1000;
+
 export class PluginRuntime {
   constructor(plugins, { actionPort } = {}) {
     this.plugins = new Map(plugins.map((p) => [p.id, p]));
     this.status = new Map(); // feedId -> { lastSuccess, lastError, nextPollAt, cardCount }
     this.timers = new Map();
+    this.pendingPolls = new Map(); // pluginId -> debounce timer for reschedule(pluginId)'s immediate poll
     this.cardOwner = new Map(); // cardId -> pluginId, last plugin to push that id
     this.actionPort = actionPort; // told to the badge on every push, see action-server.mjs
     for (const p of plugins) {
@@ -519,26 +530,67 @@ export class PluginRuntime {
     this.reschedule();
   }
 
-  reschedule() {
-    for (const t of this.timers.values()) clearInterval(t);
-    this.timers.clear();
-    const cfg = loadConfig();
-    for (const plugin of this.plugins.values()) {
-      const feedCfg = getFeedConfig(plugin.id, { intervalSeconds: plugin.defaultIntervalSeconds });
-      if (!feedCfg.enabled) continue;
-      const intervalMs = Math.max(plugin.minIntervalSeconds || 1, feedCfg.intervalSeconds) * 1000;
-      const tick = async () => {
-        const status = this.status.get(plugin.id);
-        status.nextPollAt = Date.now() + intervalMs;
-        await this._poll(plugin, feedCfg, loadConfig());
-      };
+  /**
+   * Re-arm the recurring poll timer(s) and fire an immediate poll.
+   *
+   * With no `changedPluginId`, this is the whole-badge case (pairing, a
+   * factory reset forgetting it) — every feed's poll target just changed,
+   * so every feed is re-armed and polled right away, same as start().
+   *
+   * With a `changedPluginId` (every /api/feeds, /api/cards/add, /api/cards/
+   * .../remove call site), only that one feed's timer is touched, and its
+   * immediate poll is debounced (Nexus 4e6950de) — a burst of config
+   * changes to the same feed collapses into one poll ~1s after the last
+   * change, instead of one poll per change, and every OTHER enabled feed's
+   * own timer/schedule is left alone entirely.
+   */
+  reschedule(changedPluginId) {
+    if (!changedPluginId) {
+      for (const t of this.timers.values()) clearInterval(t);
+      this.timers.clear();
+      for (const t of this.pendingPolls.values()) clearTimeout(t);
+      this.pendingPolls.clear();
+      for (const plugin of this.plugins.values()) this._armFeed(plugin, true);
+      return;
+    }
+    const plugin = this.plugins.get(changedPluginId);
+    if (!plugin) return;
+    const existingTimer = this.timers.get(changedPluginId);
+    if (existingTimer) clearInterval(existingTimer);
+    this.timers.delete(changedPluginId);
+    this._armFeed(plugin, false);
+  }
+
+  /** Re-arm one feed's recurring timer, then either poll it immediately or debounce that poll. */
+  _armFeed(plugin, immediate) {
+    const existingPending = this.pendingPolls.get(plugin.id);
+    if (existingPending) clearTimeout(existingPending);
+    this.pendingPolls.delete(plugin.id);
+
+    const feedCfg = getFeedConfig(plugin.id, { intervalSeconds: plugin.defaultIntervalSeconds });
+    if (!feedCfg.enabled) return;
+    const intervalMs = Math.max(plugin.minIntervalSeconds || 1, feedCfg.intervalSeconds) * 1000;
+    const tick = async () => {
+      const status = this.status.get(plugin.id);
+      status.nextPollAt = Date.now() + intervalMs;
+      await this._poll(plugin, feedCfg, loadConfig());
+    };
+    this.timers.set(plugin.id, setInterval(tick, intervalMs));
+
+    if (immediate) {
       tick(); // fire once immediately on (re)schedule rather than waiting a full interval
-      this.timers.set(plugin.id, setInterval(tick, intervalMs));
+    } else {
+      this.pendingPolls.set(plugin.id, setTimeout(() => {
+        this.pendingPolls.delete(plugin.id);
+        tick();
+      }, RESCHEDULE_DEBOUNCE_MS));
     }
   }
 
   stop() {
     for (const t of this.timers.values()) clearInterval(t);
     this.timers.clear();
+    for (const t of this.pendingPolls.values()) clearTimeout(t);
+    this.pendingPolls.clear();
   }
 }

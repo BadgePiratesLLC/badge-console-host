@@ -309,7 +309,7 @@ async function handleApi(req, res, pathname) {
           feedCfg.enabled = false;
           cfg.feeds[pluginId] = feedCfg;
         });
-        runtime.reschedule();
+        runtime.reschedule(pluginId);
         await runtime.evictFeed(pluginId);
       }
       return sendJson(res, 200, { ok: true });
@@ -347,7 +347,7 @@ async function handleApi(req, res, pathname) {
         if (settings && typeof settings === 'object') fc.settings = { ...fc.settings, ...settings };
         cfg.feeds[pluginId] = fc;
       });
-      runtime.reschedule();
+      runtime.reschedule(pluginId);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -417,7 +417,7 @@ async function handleApi(req, res, pathname) {
       }
       cfg.feeds[feedId] = feedCfg;
     });
-    runtime.reschedule();
+    runtime.reschedule(feedId);
     // Nexus 831d8e1a: disabling a feed stops its polling, which is the
     // only thing that would otherwise notice and clean up its cards — so
     // the disable itself has to be the thing that evicts them.
