@@ -141,7 +141,7 @@ export async function pushCardRemovals(host, port, ids, { actionPort, retries = 
     const result = await enqueueBadgeRequest(() => {
       pending = pending.filter((id) => {
         const pushedAt = lastLivePushAt.get(id);
-        const supersededByNewerPush = pushedAt && pushedAt >= requestedAt;
+        const supersededByNewerPush = pushedAt && pushedAt > requestedAt;
         if (supersededByNewerPush) {
           log.info(`card removal for id "${id}" skipped — a newer live push landed before this retry's turn.`);
         }
