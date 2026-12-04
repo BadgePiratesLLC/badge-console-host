@@ -755,3 +755,53 @@ test('reschedule only arms timers for enabled feeds, respecting minIntervalSecon
   runtime.stop();
   assert.equal(runtime.timers.size, 0);
 });
+
+test('reschedule(pluginId) only touches that feed, leaving other feeds\' timers alone (Nexus 4e6950de)', async () => {
+  resetConfigCacheForTests();
+  const changed = fakePlugin({ id: 'changed-feed', cards: [] });
+  const untouched = fakePlugin({ id: 'untouched-feed', cards: [] });
+  const runtime = new PluginRuntime([changed, untouched]);
+  updateConfig((cfg) => {
+    cfg.feeds['changed-feed'] = { enabled: true, intervalSeconds: 60, order: 0, settings: {} };
+    cfg.feeds['untouched-feed'] = { enabled: true, intervalSeconds: 60, order: 1, settings: {} };
+  });
+  runtime.start();
+  const untouchedTimerBefore = runtime.timers.get('untouched-feed');
+
+  runtime.reschedule('changed-feed');
+
+  assert.equal(runtime.timers.get('untouched-feed'), untouchedTimerBefore, 'untouched feed\'s timer must not be re-armed by a targeted reschedule');
+  runtime.stop();
+});
+
+test('reschedule(pluginId) debounces a burst of config changes to the same feed into one poll (Nexus 4e6950de)', async () => {
+  resetConfigCacheForTests();
+  let pollCount = 0;
+  const feed = {
+    id: 'burst-feed',
+    label: 'burst-feed',
+    defaultIntervalSeconds: 60,
+    minIntervalSeconds: 1,
+    credentialsSchema: [],
+    settingsSchema: [],
+    async poll() {
+      pollCount++;
+      return { cards: [] };
+    },
+  };
+  const runtime = new PluginRuntime([feed]);
+  updateConfig((cfg) => {
+    cfg.feeds['burst-feed'] = { enabled: true, intervalSeconds: 60, order: 0, settings: {} };
+  });
+
+  // Four back-to-back config POSTs to the same feed, the way four
+  // settings changes queued 16 immediate pushes before this fix.
+  runtime.reschedule('burst-feed');
+  runtime.reschedule('burst-feed');
+  runtime.reschedule('burst-feed');
+  runtime.reschedule('burst-feed');
+
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(pollCount, 1, 'four reschedules to the same feed within the debounce window must only poll once');
+  runtime.stop();
+});

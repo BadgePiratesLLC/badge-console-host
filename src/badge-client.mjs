@@ -40,16 +40,34 @@ export async function setBadgeToken(token) {
 // backlog error rather than a late, meaningless success/failure.
 const DEFAULT_MAX_QUEUE_WAIT_MS = 20000;
 let badgeQueue = Promise.resolve();
-function enqueueBadgeRequest(fn, { maxQueueWaitMs = DEFAULT_MAX_QUEUE_WAIT_MS } = {}) {
+
+// Nexus 4e6950de: the backlog-deadline error below used to always say "the
+// badge is probably unreachable", even when the badge was answering fine
+// and the queue was just long (a burst of config-change re-polls landed 16
+// pushes in 6s; 3 timed out in the backlog while 15/15 plain GETs in the
+// same window succeeded). Track the last time ANY queued call actually
+// reached the badge; if that happened after this call was enqueued, the
+// badge was reachable for the whole time this call was waiting, so the
+// failure is the queue, not the badge.
+let lastSuccessAt = 0;
+
+function enqueueBadgeRequest(fn, { maxQueueWaitMs = DEFAULT_MAX_QUEUE_WAIT_MS, exemptFromBacklog = false } = {}) {
   const enqueuedAt = Date.now();
   const run = () => {
-    const waitedMs = Date.now() - enqueuedAt;
-    if (waitedMs > maxQueueWaitMs) {
-      throw new Error(`Badge request queue backlog — waited ${Math.round(waitedMs / 1000)}s for a turn (limit ${Math.round(maxQueueWaitMs / 1000)}s); the badge is probably unreachable.`);
+    if (!exemptFromBacklog) {
+      const waitedMs = Date.now() - enqueuedAt;
+      if (waitedMs > maxQueueWaitMs) {
+        const badgeIsReachable = lastSuccessAt >= enqueuedAt;
+        const reason = badgeIsReachable
+          ? 'other requests are reaching it fine — this is a queue backlog, not a dead badge'
+          : 'the badge is probably unreachable';
+        throw new Error(`Badge request queue backlog — waited ${Math.round(waitedMs / 1000)}s for a turn (limit ${Math.round(maxQueueWaitMs / 1000)}s); ${reason}.`);
+      }
     }
     return fn();
   };
   const result = badgeQueue.then(run, run);
+  result.then(() => { lastSuccessAt = Date.now(); }, () => {});
   badgeQueue = result.then(() => undefined, () => undefined);
   return result;
 }
@@ -125,6 +143,14 @@ const lastLivePushAt = new Map(); // cardId -> Date.now() of its last non-remova
  * been live-pushed since this removal was first requested — the card
  * clearly isn't stale anymore, regardless of why the earlier attempt
  * failed.
+ *
+ * Nexus 4e6950de: removals are enqueued with `exemptFromBacklog: true`.
+ * A live feed poll queued behind a burst can fail fast past the 20s
+ * backlog deadline and just lose that poll cycle — the next one covers
+ * it. A removal has no "next cycle"; this one 1.2s retry is all it gets,
+ * and if the retry lands in the same backlog it gets fast-failed and the
+ * card never comes off the badge. Removals wait out the real queue
+ * instead of giving up on it.
  */
 export async function pushCardRemovals(host, port, ids, { actionPort, retries = 2, retryDelayMs = 1000 } = {}) {
   const requestedAt = Date.now();
@@ -149,7 +175,7 @@ export async function pushCardRemovals(host, port, ids, { actionPort, retries = 
       });
       if (pending.length === 0) return { ok: true, status: 200, body: '', skipped: true };
       return pushCardsNow(host, port, pending.map((id) => ({ id, remove: true })), { actionPort });
-    }).catch((e) => {
+    }, { exemptFromBacklog: true }).catch((e) => {
       lastErr = e;
       return null;
     });
@@ -619,4 +645,10 @@ export async function factoryReset(host, port, { timeoutMs = 5000 } = {}) {
 // Test-only escape hatch so test/badge-client.test.mjs can exercise the
 // queue's enqueue-time backlog deadline directly, with a short
 // maxQueueWaitMs, instead of waiting out the real 20s default.
-export const __test__ = { enqueueBadgeRequest };
+export const __test__ = {
+  enqueueBadgeRequest,
+  // Resets the "did the last queued call succeed" tracking the backlog
+  // error's wording uses, so one test's successful call can't leak into
+  // the next test's timing-sensitive assertion about that wording.
+  resetBacklogTrackingForTests: () => { lastSuccessAt = 0; },
+};
