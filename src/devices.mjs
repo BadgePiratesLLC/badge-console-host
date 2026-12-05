@@ -173,7 +173,16 @@ export async function removeDevice(deviceId, runtime) {
     }
   }
   await deleteDeviceToken(deviceId);
-  updateConfig((c) => { delete c.devices[deviceId]; });
+  updateConfig((c) => {
+    delete c.devices[deviceId];
+    // "desk" is a live mirror of cfg.badge (config-store.mjs's
+    // syncDeskFromLegacyBadge) — every loadConfig() re-derives it from
+    // cfg.badge.host/port/paired, so deleting the entry above alone would
+    // just have it reappear on the very next read. Clearing cfg.badge too
+    // is what the pre-existing /api/factory-reset route already does for
+    // the same reason.
+    if (deviceId === 'desk') c.badge = { host: null, port: null, paired: false };
+  });
   runtime?.forgetDevice?.(deviceId);
   log.info(`Removed device "${deviceId}"${revoked ? ' (token revoked on the badge)' : ' (forgotten locally only)'}.`);
   return { revoked };

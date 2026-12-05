@@ -372,6 +372,37 @@ test('DELETE /api/devices/:id on firmware with no /revoke route still forgets th
   assert.equal(list.devices.length, 0);
 });
 
+test('DELETE /api/devices/desk also clears cfg.badge so "desk" does not resurrect on the next read', async (t) => {
+  const badge = fakeBadge();
+  const badgePort = await listening(badge.server);
+  const hostPort = 48394;
+  await start(hostPort);
+  t.after(async () => {
+    await stop();
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+    updateConfig((cfg) => { cfg.devices = {}; });
+  });
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  // "desk" only exists via the legacy /api/badge/pair route + config-
+  // store's syncDeskFromLegacyBadge mirror, never via POST /api/devices.
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '000000' }),
+  });
+
+  const res = await fetch(`${base}/api/devices/desk`, { method: 'DELETE' });
+  assert.equal(res.status, 200);
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.deepEqual(list.devices, [], 'desk must not reappear — cfg.badge.host had to be cleared too');
+
+  const legacy = await fetch(`${base}/api/device`);
+  assert.equal(legacy.status, 409, 'the legacy single-badge routes must also see "not paired" now');
+});
+
 test('DELETE /api/devices/:id on an unknown device is a 404', async (t) => {
   const hostPort = 48392;
   await start(hostPort);
