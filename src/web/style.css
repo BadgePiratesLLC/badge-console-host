@@ -41,4 +41,10 @@ code { background: #8882; padding: 0.1rem 0.3rem; border-radius: 4px; }
 .pill.owner { background: #0969da1a; color: #0969da; }
 .add-card-picker { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
 .add-card-picker button.selected { outline: 2px solid currentColor; }
-#add-card-form { border-top: 1px solid #8883; margin-top: 0.75rem; padding-top: 0.75rem; }
+#add-card-form, #device-add-tile-form { border-top: 1px solid #8883; margin-top: 0.75rem; padding-top: 0.75rem; }
+
+.back-link { background: none; border: none; padding: 0; color: #0969da; cursor: pointer; font-size: 0.9rem; margin-bottom: 0.5rem; }
+.divider { color: #666; font-size: 0.8rem; margin: 0.75rem 0; text-transform: uppercase; }
+.device-tabs { display: flex; gap: 0.25rem; margin: 0.75rem 0; border-bottom: 1px solid #8883; }
+.device-tab { background: none; border: none; border-bottom: 2px solid transparent; padding: 0.4rem 0.8rem; cursor: pointer; font-weight: 600; color: #666; }
+.device-tab.active { color: inherit; border-bottom-color: currentColor; }

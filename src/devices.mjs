@@ -12,7 +12,8 @@ import crypto from 'node:crypto';
 import {
   exchangePairCode, setDeviceToken, deleteDeviceToken, getDeviceToken,
   getDeviceInfo, revokeDeviceToken, renameDevice as badgeRenameDevice,
-  getSleepConfig, setSleepConfig,
+  getSleepConfig, setSleepConfig, changeWifi as badgeChangeWifi,
+  getWifiStatus as badgeGetWifiStatus, factoryReset as badgeFactoryReset,
 } from './badge-client.mjs';
 import { loadConfig, updateConfig, defaultDisplay, pairedDevices, getFeedConfig } from './config-store.mjs';
 import { browse as mdnsBrowse } from './mdns.mjs';
@@ -334,6 +335,93 @@ export async function setDeviceDisplay(deviceId, patch) {
   } catch (e) {
     return { applied: false, error: e.message };
   }
+}
+
+// stocks.mjs lowercases a symbol into its id (`stocks-${symbol.toLowerCase()}`)
+// purely so ids are case-insensitive — a ticker reads wrong anywhere else
+// ("Aapl"), so it's the one slug this upper-cases instead of title-casing.
+function labelFromSlug(pluginId, slug) {
+  if (pluginId === 'stocks') return slug.toUpperCase();
+  return String(slug).replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/**
+ * Human-readable detail for each of a device's tiles (mockup screens 04/07's
+ * tile grid) — derived from `runtime.cardOwner` + the `${pluginId}-${slug}`
+ * id convention every multi-instance plugin's cardIdForValue() already
+ * follows (see stocks.mjs/worldclock.mjs), rather than a live per-device
+ * badge read. That keeps this working even while the device itself is
+ * unreachable, same as every other list/status read in this file.
+ *
+ * `tiles === null` (the pre-curation default — see config-store.mjs's
+ * syncDeskFromLegacyBadge) means "everything, unfiltered", so there's no
+ * fixed id list to look up; this approximates it with every id this
+ * process currently knows about (`cardOwner`'s full key set) and reports
+ * `curated: false` so the caller can label it as such instead of a
+ * buyer-curated list.
+ */
+export function deviceTileDetails(deviceId, runtime) {
+  const cfg = loadConfig();
+  const device = requireDevice(cfg, deviceId);
+  const curated = device.tiles !== null;
+  const ids = curated ? device.tiles : [...runtime.cardOwner.keys()];
+  const tiles = ids.map((id) => {
+    const pluginId = runtime.cardOwner.get(id) || null;
+    const plugin = pluginId ? runtime.plugins.get(pluginId) : null;
+    const prefix = pluginId ? `${pluginId}-` : null;
+    const slug = prefix && id.startsWith(prefix) ? id.slice(prefix.length) : null;
+    const label = plugin ? (slug ? `${plugin.label}: ${labelFromSlug(pluginId, slug)}` : plugin.label) : id;
+    return { id, pluginId, label, color: device.cardOverrides?.[id]?.color || null };
+  });
+  return { curated, tiles };
+}
+
+/**
+ * Devices > Advanced tab (mockup screen 06): the same Change-Wi-Fi/
+ * factory-reset actions the legacy single-badge /api/wifi and
+ * /api/factory-reset routes already offer for "desk", generalized to any
+ * device's own host/port/token instead of always reading `cfg.badge`.
+ */
+export async function changeDeviceWifi(deviceId, ssid, password) {
+  const cfg = loadConfig();
+  const device = requireDevice(cfg, deviceId);
+  const token = await getDeviceToken(deviceId);
+  return badgeChangeWifi(device.host, device.port, ssid, password, { token });
+}
+
+export async function deviceWifiStatus(deviceId) {
+  const cfg = loadConfig();
+  const device = requireDevice(cfg, deviceId);
+  const token = await getDeviceToken(deviceId);
+  return badgeGetWifiStatus(device.host, device.port, { token });
+}
+
+/**
+ * Unlike removeDevice() (which only revokes if reachable and otherwise
+ * just forgets), this always attempts the badge's own wipe first — same
+ * semantics as the legacy single-badge /api/factory-reset route, including
+ * its explicitRejection-vs-drop distinction (a dropped connection is the
+ * badge's expected success path, rebooting mid-response; an explicit
+ * non-2xx means it's still up and said no) — and only forgets the device
+ * locally in the former case, same as that route does for "desk".
+ */
+export async function factoryResetDevice(deviceId, runtime) {
+  const cfg = loadConfig();
+  const device = requireDevice(cfg, deviceId);
+  const token = await getDeviceToken(deviceId);
+  try {
+    await badgeFactoryReset(device.host, device.port, { token });
+  } catch (e) {
+    if (e.explicitRejection) throw e;
+    log.error(`Factory reset request for device "${deviceId}" may not have landed: ${e.message}`);
+  }
+  await deleteDeviceToken(deviceId);
+  updateConfig((c) => {
+    delete c.devices[deviceId];
+    if (deviceId === 'desk') c.badge = { host: null, port: null, paired: false };
+  });
+  runtime?.forgetDevice?.(deviceId);
+  log.info(`Factory reset device "${deviceId}" and forgot its local pairing.`);
 }
 
 export const __test__ = { freshDeviceId, slugify };

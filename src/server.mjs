@@ -16,7 +16,8 @@ import { browse as mdnsBrowse } from './mdns.mjs';
 import {
   discoverDevices, listDevices, pairNewDevice, renameDevice as renameDeviceRecord,
   removeDevice as removeDeviceRecord, copyTiles, reorderTiles, addDeviceTile,
-  removeDeviceTile, setDeviceTileColor, setDeviceDisplay,
+  removeDeviceTile, setDeviceTileColor, setDeviceDisplay, deviceTileDetails,
+  changeDeviceWifi, deviceWifiStatus, factoryResetDevice,
 } from './devices.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
@@ -720,6 +721,16 @@ async function handleApi(req, res, pathname) {
     }
   }
 
+  if (pathname.match(/^\/api\/devices\/[^/]+\/tiles$/) && req.method === 'GET') {
+    const deviceId = pathname.split('/')[3];
+    try {
+      const result = deviceTileDetails(deviceId, runtime);
+      return sendJson(res, 200, result);
+    } catch (e) {
+      return sendJson(res, /no such device/i.test(e.message) ? 404 : 400, { error: e.message });
+    }
+  }
+
   if (pathname.match(/^\/api\/devices\/[^/]+\/tiles$/) && req.method === 'POST') {
     const deviceId = pathname.split('/')[3];
     const body = await readJsonBody(req);
@@ -761,6 +772,52 @@ async function handleApi(req, res, pathname) {
       const result = await setDeviceDisplay(deviceId, body);
       return sendJson(res, 200, { ok: true, ...result });
     } catch (e) {
+      return sendJson(res, /no such device/i.test(e.message) ? 404 : 400, { ok: false, error: e.message });
+    }
+  }
+
+  // Devices > Advanced tab (mockup screen 06): per-device Change Wi-Fi and
+  // Factory Reset, the same actions the legacy single-badge /api/wifi and
+  // /api/factory-reset routes above offer for "desk", generalized to any
+  // device's own host/port/token via devices.mjs's wrappers.
+  if (pathname.match(/^\/api\/devices\/[^/]+\/wifi$/) && req.method === 'POST') {
+    const deviceId = pathname.split('/')[3];
+    const body = await readJsonBody(req);
+    if (typeof body.ssid !== 'string' || !body.ssid) return sendJson(res, 400, { error: 'missing ssid' });
+    try {
+      const result = await changeDeviceWifi(deviceId, body.ssid, body.password || '');
+      if (!result.ok) {
+        log.error(`Wi-Fi change request for device "${deviceId}" (ssid "${body.ssid}") failed: ${result.reason}`);
+        return sendJson(res, 502, { ok: false, error: result.reason });
+      }
+      return sendJson(res, 202, { ok: true, unconfirmed: !!result.unconfirmed });
+    } catch (e) {
+      return sendJson(res, /no such device/i.test(e.message) ? 404 : 400, { ok: false, error: e.message });
+    }
+  }
+
+  if (pathname.match(/^\/api\/devices\/[^/]+\/wifi-status$/) && req.method === 'GET') {
+    const deviceId = pathname.split('/')[3];
+    try {
+      const status = await deviceWifiStatus(deviceId);
+      return sendJson(res, 200, status);
+    } catch (e) {
+      return sendJson(res, /no such device/i.test(e.message) ? 404 : 502, { error: e.message });
+    }
+  }
+
+  // Irreversible — the UI runs its own type-to-confirm step before ever
+  // calling this, same as the legacy single-badge route; `confirm:true`
+  // here is just this route's own guard against a stray/accidental call.
+  if (pathname.match(/^\/api\/devices\/[^/]+\/factory-reset$/) && req.method === 'POST') {
+    const deviceId = pathname.split('/')[3];
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) return sendJson(res, 400, { error: 'missing {"confirm":true} — this action is irreversible' });
+    try {
+      await factoryResetDevice(deviceId, runtime);
+      return sendJson(res, 200, { ok: true });
+    } catch (e) {
+      if (e.explicitRejection) return sendJson(res, 502, { error: e.message });
       return sendJson(res, /no such device/i.test(e.message) ? 404 : 400, { ok: false, error: e.message });
     }
   }

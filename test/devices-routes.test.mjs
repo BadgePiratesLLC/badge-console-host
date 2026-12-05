@@ -21,9 +21,10 @@ process.env.BADGE_CONSOLE_ACTION_PORT = '48374';
 const { start, stop } = await import('../src/server.mjs');
 const { updateConfig } = await import('../src/config-store.mjs');
 
-function fakeBadge({ deviceToken = `tok-${Math.random().toString(36).slice(2)}`, deviceName = 'Console', sleep = { brightnessPct: 80, nightEnabled: false, nightStartHour: 22, nightEndHour: 7, nightDimPercent: 10, nightStayDimmed: false }, revokeBehavior = 'ok' } = {}) {
+function fakeBadge({ deviceToken = `tok-${Math.random().toString(36).slice(2)}`, deviceName = 'Console', sleep = { brightnessPct: 80, nightEnabled: false, nightStartHour: 22, nightEndHour: 7, nightDimPercent: 10, nightStayDimmed: false }, revokeBehavior = 'ok', factoryResetBehavior = 'ok' } = {}) {
   const requests = [];
   const live = new Map();
+  let wifiState = 'idle';
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -75,6 +76,28 @@ function fakeBadge({ deviceToken = `tok-${Math.random().toString(36).slice(2)}`,
         if (revokeBehavior === 'drop') { req.socket.destroy(); return; }
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end('ok');
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/wifi') {
+        wifiState = 'connecting';
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'connecting' }));
+        setTimeout(() => { wifiState = 'connected'; }, 20);
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/wifi-status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ state: wifiState, attemptedSsid: 'NewNetwork', currentSsid: wifiState === 'connected' ? 'NewNetwork' : 'OldNetwork' }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/factory-reset') {
+        if (factoryResetBehavior === 'drop') { req.socket.destroy(); return; }
+        if (factoryResetBehavior === 'reject') { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('forbidden'); return; }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok — resetting');
         return;
       }
 
@@ -409,6 +432,136 @@ test('DELETE /api/devices/:id on an unknown device is a 404', async (t) => {
   t.after(() => stop());
   const res = await fetch(`http://127.0.0.1:${hostPort}/api/devices/no-such-device`, { method: 'DELETE' });
   assert.equal(res.status, 404);
+});
+
+test('GET /api/devices/:id/tiles returns a newly paired device\'s (curated, empty) tile list, then the added tile\'s detail', async (t) => {
+  const hostPort = 48395;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, {}, 'Desk');
+  await teardownAll(t, [badge]);
+
+  // A brand-new device's own tiles start as an explicit empty array, not
+  // the pre-curation `null` only "desk" gets via the legacy-badge mirror
+  // (config-store.mjs's syncDeskFromLegacyBadge) — see pairNewDevice()'s
+  // own comment on why.
+  const before = await fetch(`${base}/api/devices/${device.id}/tiles`).then((r) => r.json());
+  assert.equal(before.curated, true);
+  assert.deepEqual(before.tiles, []);
+
+  await fetch(`${base}/api/devices/${device.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', settings: { symbols: 'AAPL' } }),
+  });
+
+  const after = await fetch(`${base}/api/devices/${device.id}/tiles`).then((r) => r.json());
+  assert.equal(after.curated, true);
+  assert.deepEqual(after.tiles.map((t2) => t2.id), ['stocks-aapl']);
+  assert.equal(after.tiles[0].pluginId, 'stocks');
+  assert.match(after.tiles[0].label, /AAPL/, 'a stock ticker must stay upper-case, not title-cased to "Aapl"');
+});
+
+test('GET /api/devices/desk/tiles is curated:false (unfiltered passthrough) until "desk" is explicitly curated', async (t) => {
+  const badge = fakeBadge();
+  const badgePort = await listening(badge.server);
+  const hostPort = 48400;
+  await start(hostPort);
+  t.after(async () => {
+    await stop();
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+    // cfg.badge (not just cfg.devices) must be cleared too, or the next
+    // test's loadConfig() has syncDeskFromLegacyBadge() resurrect "desk"
+    // from this still-paired legacy record — same trap the "DELETE
+    // /api/devices/desk" test above exists to cover.
+    updateConfig((cfg) => { cfg.devices = {}; cfg.badge = { host: null, port: null, paired: false }; });
+  });
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '000000' }),
+  });
+
+  const result = await fetch(`${base}/api/devices/desk/tiles`).then((r) => r.json());
+  assert.equal(result.curated, false);
+  assert.ok(Array.isArray(result.tiles));
+});
+
+test('GET /api/devices/:id/tiles on an unknown device is a 404', async (t) => {
+  const hostPort = 48396;
+  await start(hostPort);
+  t.after(() => stop());
+  const res = await fetch(`http://127.0.0.1:${hostPort}/api/devices/no-such-device/tiles`);
+  assert.equal(res.status, 404);
+});
+
+test('POST /api/devices/:id/wifi forwards to the badge and POST /api/devices/:id/factory-reset forgets the device', async (t) => {
+  const hostPort = 48397;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const wifiRes = await fetch(`${base}/api/devices/${device.id}/wifi`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ssid: 'NewNetwork', password: 'secret' }),
+  });
+  assert.equal(wifiRes.status, 202);
+  assert.ok(badge.requests.some((r) => r.method === 'POST' && r.url === '/wifi'));
+
+  const statusRes = await fetch(`${base}/api/devices/${device.id}/wifi-status`);
+  assert.equal(statusRes.status, 200);
+
+  const resetRes = await fetch(`${base}/api/devices/${device.id}/factory-reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  });
+  assert.equal(resetRes.status, 200);
+  assert.ok(badge.requests.some((r) => r.method === 'POST' && r.url === '/factory-reset'));
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices.length, 0);
+});
+
+test('POST /api/devices/:id/factory-reset without confirm:true is a clean 400', async (t) => {
+  const hostPort = 48398;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}/factory-reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(res.status, 400);
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices.length, 1, 'an unconfirmed request must not have removed the device');
+});
+
+test('POST /api/devices/:id/factory-reset leaves pairing intact when the badge explicitly rejects it', async (t) => {
+  const hostPort = 48399;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, { factoryResetBehavior: 'reject' }, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}/factory-reset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  });
+  assert.equal(res.status, 502);
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices.length, 1, 'an explicit rejection must not forget a device that is still actually paired');
 });
 
 // GET /api/devices/discover (mDNS) has no HTTP round-trip test, same as
