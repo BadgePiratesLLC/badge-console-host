@@ -14,68 +14,64 @@
   <div id="ha-overlap-banner" class="status-line" style="display:none"></div>
 </header>
 
-<section id="badge-section">
-  <h2>1. Badge</h2>
-  <div id="badge-status" class="status-line">checking…</div>
-  <div id="badge-ota-status" class="status-line"></div>
-  <div class="row" id="badge-ota-actions" style="display:none">
-    <button id="ota-check-btn">Check for update</button>
-    <button id="ota-update-btn" style="display:none">Update now</button>
-  </div>
-  <div class="row">
-    <label>Badge IP <input id="badge-host" type="text" placeholder="192.168.1.42"></label>
-    <label>Port <input id="badge-port" type="number" value="80" style="width:5em"></label>
-    <label>Code <input id="badge-code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code from the badge's Pair screen"></label>
-    <button id="pair-btn">Pair</button>
-    <button id="discover-btn">Find on network (mDNS)</button>
-  </div>
-  <div id="pair-result" class="result"></div>
-</section>
+<section id="devices-section">
+  <h2>1. Devices</h2>
+  <p class="tagline">Pair as many badges as you like — one on the desk, one at the bedside, however many you want. Each keeps its own tiles, brightness, and night-mode schedule. Feeds (weather, sports, stocks, &hellip;) are fetched once and shared across all of them.</p>
 
-<section id="device-section" style="display:none">
-  <h2>1b. Device</h2>
-  <p class="tagline">Devices &gt; rename, and Devices &gt; Change Wi-Fi (Nexus 4c522109) — only a buyer who knows the badge's current network can reach this far; if the old network is gone entirely, use Settings &gt; Wi-Fi &gt; "Set up Wi-Fi again" on the badge itself instead.</p>
-
-  <div class="row">
-    <label>Name <input id="device-name-input" type="text" maxlength="32"></label>
-    <button id="device-rename-btn">Rename</button>
-  </div>
-  <div id="device-rename-result" class="result"></div>
-
-  <div class="row">
-    <label>New Wi-Fi network (SSID) <input id="wifi-ssid-input" type="text" maxlength="32"></label>
-    <label>Password <input id="wifi-password-input" type="password" maxlength="64"></label>
-    <button id="wifi-change-btn">Change Wi-Fi</button>
-  </div>
-  <div id="wifi-change-result" class="result"></div>
-
-  <div class="row">
-    <button id="factory-reset-btn" class="danger">Factory reset</button>
-  </div>
-  <div id="factory-reset-confirm" style="display:none">
-    <p class="status-line warn">This erases Wi-Fi, the device name, pairing, and all cards, then restarts the badge into first-run setup. This can't be undone.</p>
+  <div id="devices-list-view">
+    <div id="devices-list">loading&hellip;</div>
     <div class="row">
-      <label>Type the device's current name to confirm <input id="factory-reset-confirm-input" type="text"></label>
-      <button id="factory-reset-confirm-btn" class="danger" disabled>Confirm factory reset</button>
-      <button id="factory-reset-cancel-btn">Cancel</button>
+      <button id="add-device-btn">+ Add device</button>
     </div>
   </div>
-  <div id="factory-reset-result" class="result"></div>
-</section>
 
-<section id="cards-section">
-  <h2>2. Your cards — in console order</h2>
-  <p class="tagline">Exactly what's on the badge right now, top to bottom. Move a card up/down, remove it, or add a new one — changes push to the badge immediately, no reboot.</p>
-  <div id="cards-list">loading…</div>
-  <div class="row">
-    <button id="add-card-btn">+ Add a card</button>
+  <div id="devices-add-view" style="display:none">
+    <button class="back-link" id="add-device-back-btn">&larr; Back to Devices</button>
+    <h3>Add a Device</h3>
+
+    <div id="add-device-discover-step">
+      <div class="row">
+        <button id="add-device-scan-btn">Scan network (mDNS)</button>
+      </div>
+      <div id="add-device-scan-result" class="result"></div>
+      <div id="add-device-found"></div>
+      <div class="divider">or enter its IP manually</div>
+      <div class="row">
+        <label>Badge IP <input id="add-device-manual-host" type="text" placeholder="192.168.1.42"></label>
+        <label>Port <input id="add-device-manual-port" type="number" value="80" style="width:5em"></label>
+        <button id="add-device-manual-btn">Continue</button>
+      </div>
+    </div>
+
+    <div id="add-device-pair-step" style="display:none">
+      <button class="back-link" id="add-device-pair-back-btn">&larr; Back</button>
+      <p class="status-line">Pairing with <strong id="add-device-pair-target"></strong> &mdash; enter the 6-digit code shown on the badge's own Pair screen (it refreshes every 60s).</p>
+      <div class="row">
+        <label>Code <input id="add-device-code-input" type="text" inputmode="numeric" maxlength="6"></label>
+        <label>Name this device <input id="add-device-name-input" type="text" maxlength="32"></label>
+        <button id="add-device-pair-btn">Pair Device</button>
+      </div>
+      <div id="add-device-pair-result" class="result"></div>
+    </div>
   </div>
-  <div id="add-card-form" style="display:none"></div>
+
+  <div id="device-detail-view" style="display:none">
+    <button class="back-link" id="device-detail-back-btn">&larr; Back to Devices</button>
+    <div id="device-detail-header"></div>
+    <div class="device-tabs">
+      <button class="device-tab active" data-tab="tiles">Tiles</button>
+      <button class="device-tab" data-tab="display">Display</button>
+      <button class="device-tab" data-tab="advanced">Advanced</button>
+    </div>
+    <div id="device-tab-tiles"></div>
+    <div id="device-tab-display" style="display:none"></div>
+    <div id="device-tab-advanced" style="display:none"></div>
+  </div>
 </section>
 
 <section id="feeds-section">
-  <h2>3. Feeds — advanced per-feed settings, credentials, and status</h2>
-  <p class="tagline">For most changes, use the card list above instead — this is where a feed's API key, poll interval, or raw settings live.</p>
+  <h2>2. Feeds — advanced per-feed settings, credentials, and status</h2>
+  <p class="tagline">For most changes, use a device's own Tiles tab above instead — this is where a feed's API key, poll interval, or raw settings live.</p>
   <div id="feeds-list">loading…</div>
 </section>
 

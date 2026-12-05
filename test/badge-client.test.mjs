@@ -143,11 +143,46 @@ test('pushCardRemovals() does not let a stale retry delete a card that was legit
   assert.match(logContents, /card removal for id "supersede-1" skipped — a newer live push landed/);
 });
 
+test('a live push to one device does not supersede a pending removal retry for the SAME card id on a different device (Codex P2, Nexus fc835411)', async (t) => {
+  await setBadgeToken('test-token-supersede-cross-device');
+  const badgeA = trackingBadgeServer({ failFirstN: 1 }); // Desk: only the removal's first attempt drops
+  const badgeB = trackingBadgeServer(); // Bedside: healthy, still showing the same card id
+  await new Promise((resolve) => badgeA.server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => badgeB.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const badge of [badgeA, badgeB]) {
+      badge.server.closeAllConnections();
+      await new Promise((resolve) => badge.server.close(resolve));
+    }
+  });
+  const portA = badgeA.server.address().port;
+  const portB = badgeB.server.address().port;
+
+  // Before the per-target fix, lastLivePushAt was keyed by card id alone,
+  // so a live push to Bedside (device B) for the same id would wrongly
+  // look like "a newer live push landed" to Desk's (device A) pending
+  // removal retry, which would then skip itself and leave a ghost tile
+  // on A even though nothing newer ever reached A.
+  const removalPromise = pushCardRemovals('127.0.0.1', portA, ['shared-card'], { retryDelayMs: 200 });
+  await new Promise((resolve) => setTimeout(resolve, 60)); // let A's attempt 1 fail first
+  await pushCards('127.0.0.1', portB, [{ id: 'shared-card', title: 'still live on Bedside' }]);
+  await removalPromise;
+
+  assert.equal(badgeA.getRequestCount(), 2, 'the removal retry on device A must not have been skipped because of a push to device B');
+  const removal = badgeA.received.flat().find((c) => c.id === 'shared-card');
+  assert.ok(removal, `expected the removal to actually land on device A: ${JSON.stringify(badgeA.received)}`);
+  assert.equal(removal.remove, true);
+
+  assert.equal(badgeB.received.length, 1, 'the live push to device B should still have landed, unaffected');
+  assert.notEqual(badgeB.received[0].find((c) => c.id === 'shared-card')?.remove, true);
+});
+
 test('a request that has already waited past the queue backlog deadline fails fast without touching the network', async () => {
   const { enqueueBadgeRequest } = __test__;
   let secondTaskRan = false;
-  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 60)));
+  const blocker = enqueueBadgeRequest('q-test-1', 80, () => new Promise((resolve) => setTimeout(resolve, 60)));
   const backlogged = enqueueBadgeRequest(
+    'q-test-1', 80,
     () => { secondTaskRan = true; return 'should never get here'; },
     { maxQueueWaitMs: 10 },
   );
@@ -160,9 +195,9 @@ test('the backlog error blames the queue, not the badge, once a call made after 
   const { enqueueBadgeRequest } = __test__;
   // A quick call enqueued and resolved AFTER `backlogged` was enqueued —
   // proof the badge was reachable the whole time `backlogged` was waiting.
-  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 30)));
-  const backlogged = enqueueBadgeRequest(() => 'should never get here', { maxQueueWaitMs: 10 });
-  const quickSuccess = enqueueBadgeRequest(() => 'ok');
+  const blocker = enqueueBadgeRequest('q-test-2', 80, () => new Promise((resolve) => setTimeout(resolve, 30)));
+  const backlogged = enqueueBadgeRequest('q-test-2', 80, () => 'should never get here', { maxQueueWaitMs: 10 });
+  const quickSuccess = enqueueBadgeRequest('q-test-2', 80, () => 'ok');
   await blocker;
   await quickSuccess;
   await assert.rejects(backlogged, /queue backlog, not a dead badge/);
@@ -171,10 +206,11 @@ test('the backlog error blames the queue, not the badge, once a call made after 
 test('the backlog error still blames the badge when the preceding queued call also failed', async () => {
   const { enqueueBadgeRequest, resetBacklogTrackingForTests } = __test__;
   resetBacklogTrackingForTests();
-  const blocker = enqueueBadgeRequest(() => new Promise((_, reject) => {
+  const blocker = enqueueBadgeRequest('q-test-3', 80, () => new Promise((_, reject) => {
     setTimeout(() => reject(new Error('badge unreachable')), 60);
   }));
   const backlogged = enqueueBadgeRequest(
+    'q-test-3', 80,
     () => { throw new Error('should never run'); },
     { maxQueueWaitMs: 10 },
   );
@@ -185,8 +221,8 @@ test('the backlog error still blames the badge when the preceding queued call al
 test('exemptFromBacklog:true runs the queued task even past the deadline, instead of fast-failing it', async () => {
   const { enqueueBadgeRequest } = __test__;
   let ran = false;
-  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 30)));
-  const exempt = enqueueBadgeRequest(() => { ran = true; return 'landed'; }, { maxQueueWaitMs: 10, exemptFromBacklog: true });
+  const blocker = enqueueBadgeRequest('q-test-4', 80, () => new Promise((resolve) => setTimeout(resolve, 30)));
+  const exempt = enqueueBadgeRequest('q-test-4', 80, () => { ran = true; return 'landed'; }, { maxQueueWaitMs: 10, exemptFromBacklog: true });
   await blocker;
   const result = await exempt;
   assert.equal(ran, true, 'an exempt task must run even though it waited past maxQueueWaitMs');

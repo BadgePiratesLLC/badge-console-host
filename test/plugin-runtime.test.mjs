@@ -743,6 +743,44 @@ test('reconcileOrphans() evicts an HA card whose id does not share the plugin\'s
   assert.ok(removal, `expected the orphan HA id to be removed: ${JSON.stringify(badge.received)}`);
 });
 
+test('reconcileOrphans() removes a card from a device whose own curated tile list excludes it, without touching cardOwner another device still depends on (Codex P2, Nexus fc835411)', async (t) => {
+  // A curated device's tile-list removal that never reached the badge
+  // (e.g. the host restarted before the removal push landed) leaves a
+  // ghost tile that _pushToDevices()'s normal per-push diff can't catch —
+  // devicePushedIds starts empty every boot. Startup reconciliation must
+  // sweep it even though the id is still a perfectly live, enabled
+  // plugin's card (so the owner-based orphan check alone would skip it)
+  // — and must not touch cardOwner/cardOverrides doing so, since another
+  // device can legitimately still be showing the same id.
+  resetConfigCacheForTests();
+  await setBadgeToken('test-token-reconcile-device-exclude');
+  const { setDeviceToken } = await import('../src/badge-client.mjs');
+  await setDeviceToken('bedside', 'tok-bedside');
+  const badge = fakeBadgeServerWithCards([{ id: 'stocks-aapl', title: 'ghost on this badge' }]);
+  await new Promise((resolve) => badge.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+    updateConfig((cfg) => { cfg.devices = {}; });
+  });
+  updateConfig((cfg) => {
+    cfg.cardOwner = { 'stocks-aapl': 'stocks' };
+    cfg.feeds.stocks = { enabled: true, order: 0, settings: {} };
+    cfg.devices = {
+      bedside: { id: 'bedside', host: '127.0.0.1', port: badge.server.address().port, tiles: ['worldclock-tokyo'] },
+    };
+  });
+
+  const stocks = fakePlugin({ id: 'stocks', cards: [] });
+  const runtime = new PluginRuntime([stocks]);
+  await runtime.reconcileOrphans();
+
+  const removal = badge.received.flat().find((c) => c.id === 'stocks-aapl');
+  assert.ok(removal, `expected the device-excluded card to be removed from this device: ${JSON.stringify(badge.received)}`);
+  assert.equal(removal.remove, true);
+  assert.equal(runtime.cardOwner.get('stocks-aapl'), 'stocks', 'global ownership must survive — another device can still legitimately show this id');
+});
+
 test('reschedule only arms timers for enabled feeds, respecting minIntervalSeconds', async () => {
   resetConfigCacheForTests();
   const feed = fakePlugin({ id: 'scheduled-feed', cards: [] });

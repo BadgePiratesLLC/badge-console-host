@@ -53,8 +53,8 @@
 // support the add flow.
 
 import { getSecret } from './credential-store.mjs';
-import { pushCards, pushCardRemovals, getCards } from './badge-client.mjs';
-import { loadConfig, getFeedConfig, updateConfig } from './config-store.mjs';
+import { pushCards, pushCardRemovals, getCards, getDeviceToken } from './badge-client.mjs';
+import { loadConfig, getFeedConfig, updateConfig, pairedDevices } from './config-store.mjs';
 import { log } from './logger.mjs';
 
 const SERVICE = 'badge-console-host';
@@ -76,6 +76,23 @@ export class PluginRuntime {
     this.timers = new Map();
     this.pendingPolls = new Map(); // pluginId -> debounce timer for reschedule(pluginId)'s immediate poll
     this.cardOwner = new Map(); // cardId -> pluginId, last plugin to push that id
+    // Nexus fc835411: per (deviceId, pluginId) pair, the set of card ids
+    // last successfully pushed to that device for that plugin — lets
+    // _pushToDevices() below remove a card from exactly the device(s) it
+    // should disappear from (a device's own tile list dropped it) without
+    // touching every other device still showing the same id. In-memory
+    // only, same as cardOwner was before Nexus 831d8e1a persisted that one
+    // — a host restart just rebuilds this from each device's first poll,
+    // same reasoning as this.cardOwner's own startup gap for a card whose
+    // feed stays disabled (see reconcileOrphans()).
+    this.devicePushedIds = new Map();
+    // deviceId -> Date.now() of the last successful push/removal, and ->
+    // {message, at} of the last failure — the Devices list's "last push"
+    // and "Offline" status (see server.mjs's GET /api/devices) read these
+    // rather than re-deriving them from devicePushedIds, which only knows
+    // CONTENT, not recency.
+    this.deviceLastPushAt = new Map();
+    this.deviceLastError = new Map();
     this.actionPort = actionPort; // told to the badge on every push, see action-server.mjs
     for (const p of plugins) {
       this.status.set(p.id, { lastSuccess: null, lastError: null, nextPollAt: null, cardCount: 0 });
@@ -183,14 +200,23 @@ export class PluginRuntime {
         return patched;
       });
 
-    if (cfg.badge.host) {
-      try {
-        await pushCards(cfg.badge.host, cfg.badge.port, cards, { actionPort: this.actionPort });
-      } catch (e) {
+    const devices = pairedDevices(cfg);
+    if (devices.length > 0) {
+      const outcomes = await this._pushToDevices(plugin.id, cards, devices);
+      const failures = outcomes.filter((o) => !o.ok);
+      for (const f of failures) {
+        log.error(`[${plugin.id}] push to device "${f.deviceId}" (${f.host}:${f.port}) failed: ${f.error}`);
+      }
+      // Nexus fc835411: one unreachable device (Bedside asleep/off-WiFi)
+      // must never block Desk's push, or mark the whole feed as failed —
+      // only surface a status error when EVERY paired device just failed,
+      // same severity the single-badge version of this code used to give
+      // a dead badge.
+      if (failures.length === outcomes.length) {
         const status = this.status.get(plugin.id);
-        status.lastError = { message: `Got cards but push to badge failed: ${e.message}`, at: Date.now() };
-        log.error(`[${plugin.id}] push to badge failed: ${e.message}`);
-        return { ok: false, error: e.message };
+        const detail = failures.map((f) => `${f.deviceId}: ${f.error}`).join('; ');
+        status.lastError = { message: `Got cards but push to every paired device failed: ${detail}`, at: Date.now() };
+        return { ok: false, error: detail };
       }
     }
     // Ownership is tracked off the plugin's RAW output, not the filtered
@@ -241,12 +267,104 @@ export class PluginRuntime {
       }
     });
 
-    if (!cfg.badge.host) return;
-    try {
-      await pushCardRemovals(cfg.badge.host, cfg.badge.port, staleIds, { actionPort: this.actionPort });
-      log.info(`[${pluginId}] removed stale card id(s): ${staleIds.join(', ')}`);
-    } catch (e) {
-      log.error(`[${pluginId}] gave up removing stale card id(s) ${staleIds.join(', ')}: ${e.message}`);
+    await this._removeIdsFromAllDevices(pluginId, staleIds, cfg);
+  }
+
+  /**
+   * Nexus fc835411: shared by _removeStaleIds() (a plugin stopped
+   * producing an id entirely) and evictFeed() (the whole feed turned off)
+   * — both mean "this id is gone for good," so it comes off EVERY paired
+   * device that was showing it, not just one. Per-device: a device whose
+   * own tile list never referenced the id in the first place just drops
+   * it from `devicePushedIds` bookkeeping with no network call; one
+   * device failing to take the removal never blocks another's.
+   */
+  async _removeIdsFromAllDevices(pluginId, ids, cfg) {
+    // Always attempted on every paired device, whether or not that
+    // device's own tile list (or this plugin's cardOwner bookkeeping,
+    // which a fresh-process restart doesn't restore into
+    // this.devicePushedIds) ever actually had it — a removal for an id
+    // the badge doesn't currently hold is a harmless no-op on its side,
+    // same as the single-badge version of this code always did.
+    const outcomes = await Promise.allSettled(pairedDevices(cfg).map(async (device) => {
+      const key = `${device.id}:${pluginId}`;
+      const pushedBefore = this.devicePushedIds.get(key);
+      if (pushedBefore) for (const id of ids) pushedBefore.delete(id);
+      const token = await getDeviceToken(device.id);
+      await pushCardRemovals(device.host, device.port, ids, { actionPort: this.actionPort, token });
+      this.deviceLastPushAt.set(device.id, Date.now());
+      this.deviceLastError.delete(device.id);
+      log.info(`[${pluginId}] removed id(s) from device "${device.id}": ${ids.join(', ')}`);
+    }));
+    for (const o of outcomes) {
+      if (o.status === 'rejected') log.error(`[${pluginId}] gave up removing id(s) from a device: ${o.reason?.message || o.reason}`);
+    }
+  }
+
+  /**
+   * Nexus fc835411: filters+reorders the plugin's raw output per device
+   * (each device shows only the cards in its own `tiles` list — unless
+   * `tiles` is `null`, the pre-curation default that passes everything
+   * through unfiltered, same as the single-badge behavior this replaces),
+   * applies that device's own per-card color override, pushes, and
+   * diffs against what that device was sent last time so a card that
+   * dropped off JUST this device's tile list (another device can still
+   * be showing the same id) gets removed from this one specifically.
+   * Returns one outcome per device: { deviceId, host, port, ok, error? }.
+   */
+  async _pushToDevices(pluginId, cards, devices) {
+    return Promise.all(devices.map(async (device) => {
+      const filtered = device.tiles === null
+        ? cards
+        : cards.filter((c) => c && c.id && device.tiles.includes(c.id));
+      const targetCards = device.tiles === null
+        ? filtered
+        : filtered.map((c) => {
+          const order = device.tiles.indexOf(c.id);
+          const ov = device.cardOverrides?.[c.id];
+          const patched = order === c.order && !ov?.color ? c : { ...c };
+          if (order !== -1) patched.order = order;
+          if (ov?.color) patched.color = ov.color;
+          return patched;
+        });
+      const key = `${device.id}:${pluginId}`;
+      const nowIds = new Set(targetCards.filter((c) => c && c.id).map((c) => c.id));
+      const prevIds = this.devicePushedIds.get(key) || new Set();
+      const staleForDevice = [...prevIds].filter((id) => !nowIds.has(id));
+
+      try {
+        const token = await getDeviceToken(device.id);
+        if (targetCards.length > 0) {
+          await pushCards(device.host, device.port, targetCards, { actionPort: this.actionPort, token });
+        }
+        if (staleForDevice.length > 0) {
+          await pushCardRemovals(device.host, device.port, staleForDevice, { actionPort: this.actionPort, token });
+        }
+        this.devicePushedIds.set(key, nowIds);
+        this.deviceLastPushAt.set(device.id, Date.now());
+        this.deviceLastError.delete(device.id);
+        return { deviceId: device.id, host: device.host, port: device.port, ok: true };
+      } catch (e) {
+        this.deviceLastError.set(device.id, { message: e.message, at: Date.now() });
+        return { deviceId: device.id, host: device.host, port: device.port, ok: false, error: e.message };
+      }
+    }));
+  }
+
+  /** deviceId -> { lastPushAt, lastError } — see the constructor's field comments. */
+  getDeviceStatus(deviceId) {
+    return {
+      lastPushAt: this.deviceLastPushAt.get(deviceId) || null,
+      lastError: this.deviceLastError.get(deviceId) || null,
+    };
+  }
+
+  /** Called by devices.mjs's removeDevice() — drops every in-memory trace of a device so a REUSED id (unlikely, but not impossible) starts clean. */
+  forgetDevice(deviceId) {
+    this.deviceLastPushAt.delete(deviceId);
+    this.deviceLastError.delete(deviceId);
+    for (const key of [...this.devicePushedIds.keys()]) {
+      if (key.startsWith(`${deviceId}:`)) this.devicePushedIds.delete(key);
     }
   }
 
@@ -277,13 +395,8 @@ export class PluginRuntime {
     });
 
     const cfg = loadConfig();
-    if (!cfg.badge.host) return;
-    try {
-      await pushCardRemovals(cfg.badge.host, cfg.badge.port, owned, { actionPort: this.actionPort });
-      log.info(`[${pluginId}] feed disabled — removed card id(s): ${owned.join(', ')}`);
-    } catch (e) {
-      log.error(`[${pluginId}] gave up removing card id(s) on feed disable: ${e.message}`);
-    }
+    await this._removeIdsFromAllDevices(pluginId, owned, cfg);
+    log.info(`[${pluginId}] feed disabled — removed card id(s): ${owned.join(', ')}`);
   }
 
   /**
@@ -302,20 +415,48 @@ export class PluginRuntime {
    */
   async reconcileOrphans() {
     const cfg = loadConfig();
-    if (!cfg.badge.host) return;
+    // Nexus fc835411: each paired device gets its own GET /cards ground
+    // truth and its own orphan list — one device's stale/pre-cardOwner id
+    // has nothing to do with another's, and one unreachable device must
+    // not stop this from cleaning up the rest.
+    await Promise.allSettled(pairedDevices(cfg).map((device) => this._reconcileOrphansForDevice(device)));
+  }
+
+  async _reconcileOrphansForDevice(device) {
     let liveCards;
     try {
-      liveCards = await getCards(cfg.badge.host, cfg.badge.port);
+      liveCards = await getCards(device.host, device.port);
     } catch (e) {
-      log.error(`startup reconcile: could not read GET /cards: ${e.message}`);
+      log.error(`startup reconcile: could not read GET /cards from device "${device.id}": ${e.message}`);
       return;
     }
     if (!Array.isArray(liveCards)) return;
 
     const orphans = [];
+    // Nexus fc835411 (Codex P2): a curated device's (tiles !== null)
+    // removal of some id can fail to reach the badge before a host
+    // restart — devicePushedIds starts empty on every boot, so
+    // _pushToDevices()'s normal per-push diff has nothing to compare
+    // against and never notices the ghost. The owner-based orphan check
+    // below can't catch it either: the id is usually still legitimately
+    // owned by an enabled plugin, just excluded from THIS device's own
+    // tile list. Reconciled separately, before that check, so the fix
+    // never touches cardOwner/cardOverrides — other devices still showing
+    // the same id depend on those staying put.
+    const excludedHere = [];
     for (const card of liveCards) {
       const id = card && card.id;
       if (!id) continue;
+
+      const matchesHostPrefix = [...this.plugins.values()].some((p) =>
+        (p.cardIdPrefixes || [`${p.id}-`]).some((prefix) => id.startsWith(prefix)),
+      );
+
+      if (device.tiles !== null && !device.tiles.includes(id)) {
+        if (matchesHostPrefix) excludedHere.push(id);
+        continue;
+      }
+
       const ownerId = this.cardOwner.get(id);
       const ownerPlugin = ownerId ? this.plugins.get(ownerId) : null;
       const ownerEnabled = ownerPlugin
@@ -323,11 +464,19 @@ export class PluginRuntime {
         : false;
       if (ownerPlugin && ownerEnabled) continue; // that plugin's own first poll will settle it
 
-      const matchesHostPrefix = [...this.plugins.values()].some((p) =>
-        (p.cardIdPrefixes || [`${p.id}-`]).some((prefix) => id.startsWith(prefix)),
-      );
       if (matchesHostPrefix) orphans.push(id);
     }
+
+    if (excludedHere.length > 0) {
+      try {
+        const token = await getDeviceToken(device.id);
+        await pushCardRemovals(device.host, device.port, excludedHere, { actionPort: this.actionPort, token });
+        log.info(`startup reconcile: removed device "${device.id}"-excluded card id(s) not on its own curated tile list: ${excludedHere.join(', ')}`);
+      } catch (e) {
+        log.error(`startup reconcile: could not remove device-excluded id(s) from device "${device.id}": ${e.message}`);
+      }
+    }
+
     if (orphans.length === 0) return;
 
     updateConfig((c) => {
@@ -338,10 +487,11 @@ export class PluginRuntime {
       }
     });
     try {
-      await pushCardRemovals(cfg.badge.host, cfg.badge.port, orphans, { actionPort: this.actionPort });
-      log.info(`startup reconcile: removed orphan card id(s): ${orphans.join(', ')}`);
+      const token = await getDeviceToken(device.id);
+      await pushCardRemovals(device.host, device.port, orphans, { actionPort: this.actionPort, token });
+      log.info(`startup reconcile: removed orphan card id(s) from device "${device.id}": ${orphans.join(', ')}`);
     } catch (e) {
-      log.error(`startup reconcile: gave up removing orphan id(s) ${orphans.join(', ')}: ${e.message}`);
+      log.error(`startup reconcile: gave up removing orphan id(s) from device "${device.id}" ${orphans.join(', ')}: ${e.message}`);
     }
   }
 

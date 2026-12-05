@@ -4,7 +4,7 @@
 // generated for itself — see credential-store.mjs for where that token
 // lives on this side.
 
-import { getSecret, setSecret } from './credential-store.mjs';
+import { getSecret, setSecret, deleteSecret } from './credential-store.mjs';
 import { log } from './logger.mjs';
 
 const SERVICE = 'badge-console-host';
@@ -16,6 +16,36 @@ export async function getBadgeToken() {
 
 export async function setBadgeToken(token) {
   return setSecret(SERVICE, TOKEN_ACCOUNT, token);
+}
+
+// Nexus fc835411: each badge has always generated its OWN token at pairing
+// (see exchangePairCode() below) — the host just never had anywhere to
+// keep more than one. Device tokens live under their own account per
+// deviceId; "desk" is ALSO mirrored into the legacy TOKEN_ACCOUNT key so
+// every pre-existing call below that still calls getBadgeToken() with no
+// deviceId (OTA, Wi-Fi, rename, factory-reset — all deliberately left
+// single-device in this ticket, see config-store.mjs's header comment)
+// keeps working unchanged.
+function deviceTokenAccount(deviceId) {
+  return `badge-token:${deviceId}`;
+}
+
+export async function getDeviceToken(deviceId) {
+  if (deviceId === 'desk') {
+    const legacy = await getBadgeToken();
+    if (legacy) return legacy;
+  }
+  return getSecret(SERVICE, deviceTokenAccount(deviceId));
+}
+
+export async function setDeviceToken(deviceId, token) {
+  if (deviceId === 'desk') await setBadgeToken(token);
+  return setSecret(SERVICE, deviceTokenAccount(deviceId), token);
+}
+
+export async function deleteDeviceToken(deviceId) {
+  if (deviceId === 'desk') await deleteSecret(SERVICE, TOKEN_ACCOUNT);
+  return deleteSecret(SERVICE, deviceTokenAccount(deviceId));
 }
 
 // Nexus bd61df20: a settings change fires an immediate re-poll of every
@@ -39,25 +69,40 @@ export async function setBadgeToken(token) {
 // "wait out a 4-5s timeout per queued item," and callers see a clear
 // backlog error rather than a late, meaningless success/failure.
 const DEFAULT_MAX_QUEUE_WAIT_MS = 20000;
-let badgeQueue = Promise.resolve();
+
+// Nexus fc835411: one FIFO queue PER BADGE (keyed by host:port), not one
+// global queue for the whole host — a slow/unreachable Bedside must never
+// make Desk's pushes wait behind it. A single-device install only ever
+// touches one key, so this is behavior-identical to the one queue this
+// used to be.
+const queues = new Map(); // "host:port" -> { chain: Promise, lastSuccessAt }
+
+function queueStateFor(host, port) {
+  const key = `${host}:${Number(port) || 80}`;
+  let state = queues.get(key);
+  if (!state) {
+    state = { chain: Promise.resolve(), lastSuccessAt: 0 };
+    queues.set(key, state);
+  }
+  return state;
+}
 
 // Nexus 4e6950de: the backlog-deadline error below used to always say "the
 // badge is probably unreachable", even when the badge was answering fine
 // and the queue was just long (a burst of config-change re-polls landed 16
 // pushes in 6s; 3 timed out in the backlog while 15/15 plain GETs in the
 // same window succeeded). Track the last time ANY queued call actually
-// reached the badge; if that happened after this call was enqueued, the
+// reached THIS badge; if that happened after this call was enqueued, the
 // badge was reachable for the whole time this call was waiting, so the
 // failure is the queue, not the badge.
-let lastSuccessAt = 0;
-
-function enqueueBadgeRequest(fn, { maxQueueWaitMs = DEFAULT_MAX_QUEUE_WAIT_MS, exemptFromBacklog = false } = {}) {
+function enqueueBadgeRequest(host, port, fn, { maxQueueWaitMs = DEFAULT_MAX_QUEUE_WAIT_MS, exemptFromBacklog = false } = {}) {
+  const state = queueStateFor(host, port);
   const enqueuedAt = Date.now();
   const run = () => {
     if (!exemptFromBacklog) {
       const waitedMs = Date.now() - enqueuedAt;
       if (waitedMs > maxQueueWaitMs) {
-        const badgeIsReachable = lastSuccessAt >= enqueuedAt;
+        const badgeIsReachable = state.lastSuccessAt >= enqueuedAt;
         const reason = badgeIsReachable
           ? 'other requests are reaching it fine — this is a queue backlog, not a dead badge'
           : 'the badge is probably unreachable';
@@ -66,9 +111,9 @@ function enqueueBadgeRequest(fn, { maxQueueWaitMs = DEFAULT_MAX_QUEUE_WAIT_MS, e
     }
     return fn();
   };
-  const result = badgeQueue.then(run, run);
-  result.then(() => { lastSuccessAt = Date.now(); }, () => {});
-  badgeQueue = result.then(() => undefined, () => undefined);
+  const result = state.chain.then(run, run);
+  result.then(() => { state.lastSuccessAt = Date.now(); }, () => {});
+  state.chain = result.then(() => undefined, () => undefined);
   return result;
 }
 
@@ -84,11 +129,11 @@ function badgeUrl(host, port, pathname) {
  * function's only job is the HTTP round trip.
  */
 export async function pushCards(host, port, cards, opts = {}) {
-  return enqueueBadgeRequest(() => pushCardsNow(host, port, cards, opts));
+  return enqueueBadgeRequest(host, port, () => pushCardsNow(host, port, cards, opts));
 }
 
-async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort } = {}) {
-  const token = await getBadgeToken();
+async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -114,7 +159,7 @@ async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort } 
     // a card that's genuinely gone from one that came back for real while
     // a removal retry was still in its backoff.
     for (const c of cards) {
-      if (c && c.id && !c.remove) lastLivePushAt.set(c.id, Date.now());
+      if (c && c.id && !c.remove) lastLivePushAt.set(livePushKey(host, port, c.id), Date.now());
     }
     return { ok: true, status: res.status, body: text };
   } finally {
@@ -122,7 +167,15 @@ async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort } 
   }
 }
 
-const lastLivePushAt = new Map(); // cardId -> Date.now() of its last non-removal push
+// Nexus fc835411 (Codex P2): multiple devices can show the same card id —
+// without the host/port in the key, a live push of that id to Bedside
+// would supersede a pending removal on Desk that no newer push actually
+// reached. Keyed per-target, same as the request queues themselves.
+function livePushKey(host, port, id) {
+  return `${host}:${Number(port) || 80}|${id}`;
+}
+
+const lastLivePushAt = new Map(); // livePushKey(host,port,id) -> Date.now() of its last non-removal push to that target
 
 /**
  * POST a set of explicit `{ id, remove: true }` cards, retrying on
@@ -152,7 +205,7 @@ const lastLivePushAt = new Map(); // cardId -> Date.now() of its last non-remova
  * card never comes off the badge. Removals wait out the real queue
  * instead of giving up on it.
  */
-export async function pushCardRemovals(host, port, ids, { actionPort, retries = 2, retryDelayMs = 1000 } = {}) {
+export async function pushCardRemovals(host, port, ids, { actionPort, retries = 2, retryDelayMs = 1000, token } = {}) {
   const requestedAt = Date.now();
   let pending = [...ids];
   let lastErr;
@@ -164,9 +217,9 @@ export async function pushCardRemovals(host, port, ids, { actionPort, retries = 
     // attempt actually gets its turn. Checking before enqueueing would
     // leave the exact race Codex flagged: a live push that slips in
     // between the check and this attempt's turn on the wire.
-    const result = await enqueueBadgeRequest(() => {
+    const result = await enqueueBadgeRequest(host, port, () => {
       pending = pending.filter((id) => {
-        const pushedAt = lastLivePushAt.get(id);
+        const pushedAt = lastLivePushAt.get(livePushKey(host, port, id));
         const supersededByNewerPush = pushedAt && pushedAt > requestedAt;
         if (supersededByNewerPush) {
           log.info(`card removal for id "${id}" skipped — a newer live push landed before this retry's turn.`);
@@ -174,7 +227,7 @@ export async function pushCardRemovals(host, port, ids, { actionPort, retries = 
         return !supersededByNewerPush;
       });
       if (pending.length === 0) return { ok: true, status: 200, body: '', skipped: true };
-      return pushCardsNow(host, port, pending.map((id) => ({ id, remove: true })), { actionPort });
+      return pushCardsNow(host, port, pending.map((id) => ({ id, remove: true })), { actionPort, token });
     }, { exemptFromBacklog: true }).catch((e) => {
       lastErr = e;
       return null;
@@ -201,7 +254,7 @@ export async function pushCardRemovals(host, port, ids, { actionPort, retries = 
  * never to render anything a buyer sees.
  */
 export async function getCards(host, port, opts = {}) {
-  return enqueueBadgeRequest(() => getCardsNow(host, port, opts));
+  return enqueueBadgeRequest(host, port, () => getCardsNow(host, port, opts));
 }
 
 async function getCardsNow(host, port, { timeoutMs = 5000 } = {}) {
@@ -225,7 +278,7 @@ async function getCardsNow(host, port, { timeoutMs = 5000 } = {}) {
  * /api/state haOverlap field).
  */
 export async function getHaStatus(host, port, opts = {}) {
-  return enqueueBadgeRequest(() => getHaStatusNow(host, port, opts));
+  return enqueueBadgeRequest(host, port, () => getHaStatusNow(host, port, opts));
 }
 
 async function getHaStatusNow(host, port, { timeoutMs = 4000 } = {}) {
@@ -253,7 +306,7 @@ async function getHaStatusNow(host, port, { timeoutMs = 4000 } = {}) {
  * just the HA-direct subset before calling this.
  */
 export async function reorderHaEntities(host, port, moves, opts = {}) {
-  return enqueueBadgeRequest(() => reorderHaEntitiesNow(host, port, moves, opts));
+  return enqueueBadgeRequest(host, port, () => reorderHaEntitiesNow(host, port, moves, opts));
 }
 
 async function reorderHaEntitiesNow(host, port, moves, { timeoutMs = 5000 } = {}) {
@@ -283,7 +336,7 @@ async function reorderHaEntitiesNow(host, port, moves, { timeoutMs = 5000 } = {}
  * standalone route instead of requiring a full reconfigure.
  */
 export async function removeHaEntity(host, port, id, opts = {}) {
-  return enqueueBadgeRequest(() => removeHaEntityNow(host, port, id, opts));
+  return enqueueBadgeRequest(host, port, () => removeHaEntityNow(host, port, id, opts));
 }
 
 async function removeHaEntityNow(host, port, id, { timeoutMs = 5000 } = {}) {
@@ -313,11 +366,11 @@ async function removeHaEntityNow(host, port, id, { timeoutMs = 5000 } = {}) {
  * availableVersion: string|null, checking: boolean }.
  */
 export async function getOtaStatus(host, port, opts = {}) {
-  return enqueueBadgeRequest(() => getOtaStatusNow(host, port, opts));
+  return enqueueBadgeRequest(host, port, () => getOtaStatusNow(host, port, opts));
 }
 
-async function getOtaStatusNow(host, port, { timeoutMs = 4000 } = {}) {
-  const token = await getBadgeToken();
+async function getOtaStatusNow(host, port, { timeoutMs = 4000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -340,7 +393,7 @@ async function getOtaStatusNow(host, port, { timeoutMs = 4000 } = {}) {
  * in this one's response.
  */
 export async function checkBadgeForUpdate(host, port, opts = {}) {
-  return enqueueBadgeRequest(() => checkBadgeForUpdateNow(host, port, opts));
+  return enqueueBadgeRequest(host, port, () => checkBadgeForUpdateNow(host, port, opts));
 }
 
 async function checkBadgeForUpdateNow(host, port, { timeoutMs = 5000 } = {}) {
@@ -401,7 +454,7 @@ export async function triggerBadgeUpdate(host, port, {
     // is about to be busy flashing anyway, so letting a scheduled feed
     // push jump in front of/alongside this just adds another doomed
     // request to the pile.
-    await enqueueBadgeRequest(async () => {
+    await enqueueBadgeRequest(host, port, async () => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -498,8 +551,8 @@ export async function exchangePairCode(host, port, code) {
  * even try. This function never logs or returns the password anywhere;
  * the caller's own copy is this function's only read of it.
  */
-export async function changeWifi(host, port, ssid, password) {
-  const token = await getBadgeToken();
+export async function changeWifi(host, port, ssid, password, { token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) return { ok: false, reason: 'Badge is not paired yet — no auth token stored.' };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
@@ -544,8 +597,8 @@ export async function changeWifi(host, port, ssid, password) {
  * only `state` ("idle"/"connecting"/"connected"/"rolled_back"),
  * `attemptedSsid`, and `currentSsid`.
  */
-export async function getWifiStatus(host, port, { timeoutMs = 4000 } = {}) {
-  const token = await getBadgeToken();
+export async function getWifiStatus(host, port, { timeoutMs = 4000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -565,8 +618,8 @@ export async function getWifiStatus(host, port, { timeoutMs = 4000 } = {}) {
  * GET /device — Nexus 4c522109 section B: the badge's current name, for
  * the Devices list / rename UI.
  */
-export async function getDeviceInfo(host, port, { timeoutMs = 4000 } = {}) {
-  const token = await getBadgeToken();
+export async function getDeviceInfo(host, port, { timeoutMs = 4000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -587,8 +640,8 @@ export async function getDeviceInfo(host, port, { timeoutMs = 4000 } = {}) {
  * re-advertises mDNS under the new name immediately; this call itself just
  * confirms the badge accepted it.
  */
-export async function renameDevice(host, port, name, { timeoutMs = 5000 } = {}) {
-  const token = await getBadgeToken();
+export async function renameDevice(host, port, name, { timeoutMs = 5000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -613,8 +666,8 @@ export async function renameDevice(host, port, name, { timeoutMs = 5000 } = {}) 
  * confirm — this function adds no confirm step of its own, it's the one
  * that actually does it.
  */
-export async function factoryReset(host, port, { timeoutMs = 5000 } = {}) {
-  const token = await getBadgeToken();
+export async function factoryReset(host, port, { timeoutMs = 5000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
   if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -642,6 +695,83 @@ export async function factoryReset(host, port, { timeoutMs = 5000 } = {}) {
   }
 }
 
+/**
+ * POST /revoke {confirm:true} — Nexus fc835411 "Remove Device". Lighter
+ * than factoryReset() above: invalidates only this badge's auth token
+ * (QACode_27's AuthToken::rotateToken(), via UsageServer's /revoke route),
+ * leaving Wi-Fi, the device name, and every card untouched. Older firmware
+ * without this route 404s — the caller (devices.mjs's removeDevice())
+ * treats that the same as unreachable: forget the device locally anyway,
+ * since there's nothing more this side can do about a token the badge
+ * firmware itself can't rotate.
+ */
+export async function revokeDeviceToken(host, port, { timeoutMs = 5000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/revoke'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify({ confirm: true }),
+      signal: controller.signal,
+    });
+    if (res.status === 404) {
+      const err = new Error('This badge\'s firmware has no /revoke route yet.');
+      err.notSupported = true;
+      throw err;
+    }
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`Badge rejected revoke (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * GET/POST /sleep-config (QACode_27's SleepManager, Nexus 5532d64a +
+ * fc835411's nightDimPercent/nightStayDimmed addition) — the remote
+ * control behind the Devices > Display tab's brightness slider and night-
+ * mode schedule. POST body is partial-update, same as the badge's own
+ * route: only the fields present get changed.
+ */
+export async function getSleepConfig(host, port, { timeoutMs = 4000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/sleep-config'), {
+      headers: { 'X-Auth-Token': token },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Badge rejected GET /sleep-config (HTTP ${res.status})`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function setSleepConfig(host, port, body, { timeoutMs = 5000, token: tokenOverride } = {}) {
+  const token = tokenOverride || await getBadgeToken();
+  if (!token) throw new Error('Badge is not paired yet — no auth token stored.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(badgeUrl(host, port, '/sleep-config'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`Badge rejected POST /sleep-config (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Test-only escape hatch so test/badge-client.test.mjs can exercise the
 // queue's enqueue-time backlog deadline directly, with a short
 // maxQueueWaitMs, instead of waiting out the real 20s default.
@@ -650,5 +780,5 @@ export const __test__ = {
   // Resets the "did the last queued call succeed" tracking the backlog
   // error's wording uses, so one test's successful call can't leak into
   // the next test's timing-sensitive assertion about that wording.
-  resetBacklogTrackingForTests: () => { lastSuccessAt = 0; },
+  resetBacklogTrackingForTests: () => { queues.clear(); },
 };

@@ -24,200 +24,452 @@ function timeUntil(ms) {
   return `in ${Math.round(s / 60)}m`;
 }
 
-let lastFeeds = []; // Nexus a82205d6: the add-card picker and its settings
-// form are built from the same plugin list /api/state already fetches —
-// cached here so loadCards() (on its own poll cadence) doesn't need a
+let lastFeeds = []; // Nexus a82205d6 / fc835411: the add-tile picker and its
+// settings form are built from the same plugin list /api/state already
+// fetches — cached here so a device's own add-tile form doesn't need a
 // second round trip just to know each plugin's label/settingsSchema.
-
-async function loadState() {
-  const state = await api('/api/state');
-  lastFeeds = state.feeds;
-  renderBadge(state.badge);
-  renderFeeds(state.feeds);
-  renderHaOverlap(state.haOverlap || []);
-  if (state.badge.paired) {
-    loadOtaStatus();
-    document.getElementById('device-section').style.display = '';
-    loadDevice();
-  } else {
-    document.getElementById('badge-ota-actions').style.display = 'none';
-    document.getElementById('badge-ota-status').textContent = '';
-    document.getElementById('device-section').style.display = 'none';
-  }
-  loadSelfUpdateStatus();
-  loadCards();
-}
-
-// Nexus 4c522109: device name + Wi-Fi change + factory reset. Only shown
-// once paired — a known host/port/token is what every one of these calls
-// needs.
-let currentDeviceName = '';
-
-async function loadDevice() {
-  try {
-    const info = await api('/api/device');
-    currentDeviceName = info.name || '';
-    const input = document.getElementById('device-name-input');
-    // Don't clobber a name the buyer is mid-typing into the field.
-    if (document.activeElement !== input) input.value = currentDeviceName;
-  } catch {
-    // Badge briefly unreachable — leave whatever was last loaded showing
-    // rather than blank it out (same reasoning as loadOtaStatus()).
-  }
-}
-
-// Nexus a82205d6: the card list is read straight off the badge's own GET
-// /cards (see server.mjs's /api/cards handler) — "what's shown matches
-// the list" is true by construction, there is no separate host-side idea
-// of the card list to drift out of sync with the console.
-async function loadCards() {
-  const container = document.getElementById('cards-list');
-  let cards, paired;
-  try {
-    ({ cards, paired } = await api('/api/cards'));
-  } catch (e) {
-    container.innerHTML = `<p class="status-line warn">Could not load cards: ${e.message}</p>`;
-    return;
-  }
-  if (!paired) {
-    container.innerHTML = '<p class="status-line">Pair with your badge above to see its cards here.</p>';
-    return;
-  }
-  renderCards(cards);
-}
-
-function renderCards(cards) {
-  const container = document.getElementById('cards-list');
-  container.innerHTML = '';
-
-  if (cards.length === 0) {
-    container.innerHTML = '<p class="status-line">No cards yet — use "+ Add a card" below.</p>';
-    return;
-  }
-
-  // Nexus a82205d6 Codex review: render in the badge's own order instead
-  // of splitting into "managed" then "unmanaged" groups — grouping moved
-  // a badge-direct card that sits in the middle of the console's order to
-  // the bottom of this list, which broke AC5 ("what's shown matches the
-  // list, in that order"). Each row's own 'unmanaged' class still marks
-  // badge-direct cards read-only in place (see renderCardRow below).
-  const managed = cards.filter((c) => c.reorderable);
-  cards.forEach((card) => {
-    container.appendChild(renderCardRow(card, managed, managed.indexOf(card)));
-  });
-}
-
-async function moveCard(sortedCards, id, direction) {
-  const idx = sortedCards.findIndex((c) => c.id === id);
-  const swapIdx = idx + direction;
-  if (swapIdx < 0 || swapIdx >= sortedCards.length) return;
-  const reordered = [...sortedCards];
-  [reordered[idx], reordered[swapIdx]] = [reordered[swapIdx], reordered[idx]];
-  await api('/api/cards/reorder', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ moves: reordered.map((c, i) => ({ id: c.id, order: i })) }),
-  });
-  loadCards();
-}
-
-function renderCardRow(card, sortedCards, index) {
-  const div = document.createElement('div');
-  div.className = 'card-row' + (card.reorderable ? '' : ' unmanaged');
-
-  if (card.reorderable) {
-    const btns = document.createElement('div');
-    btns.className = 'order-btns';
-    btns.innerHTML = `
-      <button data-role="move-up" title="Move up" ${index === 0 ? 'disabled' : ''}>&uarr;</button>
-      <button data-role="move-down" title="Move down" ${index === sortedCards.length - 1 ? 'disabled' : ''}>&darr;</button>
-    `;
-    btns.querySelector('[data-role="move-up"]').addEventListener('click', () => moveCard(sortedCards, card.id, -1));
-    btns.querySelector('[data-role="move-down"]').addEventListener('click', () => moveCard(sortedCards, card.id, 1));
-    div.appendChild(btns);
-  }
-
-  // Nexus a82205d6 Codex review (P1): card title/subtitle/value can come
-  // straight from a badge-direct HA entity's friendly_name/state, which
-  // is attacker-controllable — textContent, never innerHTML, for any of it.
-  const info = document.createElement('div');
-  info.className = 'card-info';
-
-  const titleEl = document.createElement('span');
-  titleEl.className = 'card-title';
-  titleEl.textContent = card.title;
-  info.appendChild(titleEl);
-
-  const pillEl = document.createElement('span');
-  pillEl.className = card.ownerLabel ? 'pill owner' : 'pill';
-  pillEl.textContent = card.ownerLabel || 'badge-direct';
-  info.appendChild(pillEl);
-
-  const subBits = [card.subtitle, card.value !== undefined && card.value !== '' ? `${card.value}${card.unit || ''}` : null].filter(Boolean);
-  const subEl = document.createElement('div');
-  subEl.className = 'card-sub';
-  subEl.textContent = subBits.join(' · ');
-  info.appendChild(subEl);
-
-  div.appendChild(info);
-
-  if (card.removable) {
-    const removeBtn = document.createElement('button');
-    removeBtn.textContent = 'Remove';
-    removeBtn.addEventListener('click', async () => {
-      const msg = card.removeScope === 'feed'
-        ? `Remove "${card.title}"? This is this feed's only card, so this turns the whole feed off.`
-        : `Remove "${card.title}"?`;
-      if (!confirm(msg)) return;
-      removeBtn.disabled = true;
-      try {
-        await api(`/api/cards/${encodeURIComponent(card.id)}/remove`, { method: 'POST' });
-        loadState();
-      } catch (e) {
-        alert(`Could not remove: ${e.message}`);
-        removeBtn.disabled = false;
-      }
-    });
-    div.appendChild(removeBtn);
-  }
-
-  return div;
-}
 
 const ADD_VALUE_LABEL = {
   stocks: 'Stock symbol (e.g. AAPL)',
   worldclock: 'City name (e.g. Tokyo)',
 };
 
-function closeAddCardForm() {
-  const wrapper = document.getElementById('add-card-form');
-  wrapper.style.display = 'none';
-  wrapper.innerHTML = '';
+async function loadState() {
+  const state = await api('/api/state');
+  lastFeeds = state.feeds;
+  renderFeeds(state.feeds);
+  renderHaOverlap(state.haOverlap || []);
+  loadSelfUpdateStatus();
+  loadDevices();
 }
 
-function renderAddCardForm(plugin) {
-  // A sibling of the picker, not a replacement for it (Nexus a82205d6) —
-  // this only fills the picked-plugin's own detail area so choosing a
-  // different plugin afterward doesn't need the picker itself rebuilt.
-  const detail = document.getElementById('add-card-detail');
-  detail.innerHTML = '';
+// --- Devices (Nexus fc835411): multiple paired badges per home, each with
+// its own tiles and display settings. Three views sharing one section —
+// list (default), add-device, and a per-device detail with Tiles/Display/
+// Advanced tabs — toggled by show/hide rather than any client routing, same
+// "plain vanilla JS" idiom as the rest of this file. ---
 
-  const feedState = lastFeeds.find((f) => f.id === plugin.id);
-  const alreadyOn = !!feedState?.config.enabled;
+let currentView = 'list'; // 'list' | 'add' | 'detail'
+let currentDeviceId = null;
+let currentTab = 'tiles';
+let lastDevices = [];
 
-  if (alreadyOn && typeof ADD_VALUE_LABEL[plugin.id] !== 'string') {
-    detail.innerHTML = `<p class="status-line">${plugin.label} is already on your console — edit it from the Feeds section below instead of adding another.</p>`;
+function showDevicesView(view) {
+  currentView = view;
+  document.getElementById('devices-list-view').style.display = view === 'list' ? '' : 'none';
+  document.getElementById('devices-add-view').style.display = view === 'add' ? '' : 'none';
+  document.getElementById('device-detail-view').style.display = view === 'detail' ? '' : 'none';
+}
+
+// Polled on the same 10s loop as everything else. Only the devices-list
+// view and the open detail view's status HEADER re-render here — never an
+// active tab's own content, so this never clobbers a buyer mid-typing into
+// an add-tile/rename/Wi-Fi form the same way loadDevice() used to guard
+// against for the single-badge version of the name field.
+async function loadDevices() {
+  let devices;
+  try {
+    ({ devices } = await api('/api/devices'));
+  } catch (e) {
+    document.getElementById('devices-list').innerHTML = `<p class="status-line warn">Could not load devices: ${e.message}</p>`;
+    return [];
+  }
+  lastDevices = devices;
+  if (currentView === 'list') renderDevicesList(devices);
+  if (currentView === 'detail' && currentDeviceId) {
+    const d = devices.find((x) => x.id === currentDeviceId);
+    if (d) renderDeviceDetailHeader(d);
+  }
+  return devices;
+}
+
+function renderDevicesList(devices) {
+  const container = document.getElementById('devices-list');
+  container.innerHTML = '';
+  if (devices.length === 0) {
+    container.innerHTML = '<p class="status-line">No devices yet — use "+ Add device" below to pair your first badge.</p>';
     return;
   }
+  devices.forEach((d) => container.appendChild(renderDeviceRow(d)));
+}
+
+function renderDeviceRow(d) {
+  const div = document.createElement('div');
+  div.className = 'card-row';
+  div.style.cursor = 'pointer';
+
+  const info = document.createElement('div');
+  info.className = 'card-info';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'card-title';
+  titleEl.textContent = d.name;
+  info.appendChild(titleEl);
+
+  const pillEl = document.createElement('span');
+  pillEl.className = 'pill ' + (d.connected ? 'ok' : 'off');
+  pillEl.textContent = d.connected ? 'connected' : 'offline';
+  info.appendChild(pillEl);
+
+  const subEl = document.createElement('div');
+  subEl.className = 'card-sub';
+  subEl.textContent = [
+    `last push ${timeAgo(d.lastPushAt)}`,
+    d.firmwareVersion ? `firmware v${d.firmwareVersion}` : null,
+    d.ip || null,
+    `${d.tileCount === null ? 'all' : d.tileCount}/12 tiles`,
+  ].filter(Boolean).join(' · ');
+  info.appendChild(subEl);
+
+  div.appendChild(info);
+  const chevron = document.createElement('span');
+  chevron.className = 'chevron';
+  chevron.style.transform = 'rotate(90deg)';
+  div.appendChild(chevron);
+  div.addEventListener('click', () => openDeviceDetail(d.id));
+  return div;
+}
+
+document.getElementById('add-device-btn').addEventListener('click', () => {
+  resetAddDeviceView();
+  showDevicesView('add');
+});
+
+document.getElementById('add-device-back-btn').addEventListener('click', () => {
+  showDevicesView('list');
+});
+
+function resetAddDeviceView() {
+  document.getElementById('add-device-discover-step').style.display = '';
+  document.getElementById('add-device-pair-step').style.display = 'none';
+  document.getElementById('add-device-found').innerHTML = '';
+  document.getElementById('add-device-scan-result').textContent = '';
+  document.getElementById('add-device-manual-host').value = '';
+  document.getElementById('add-device-manual-port').value = '80';
+}
+
+document.getElementById('add-device-scan-btn').addEventListener('click', async () => {
+  const resultEl = document.getElementById('add-device-scan-result');
+  resultEl.textContent = 'Searching the local network (3s)…';
+  const foundEl = document.getElementById('add-device-found');
+  foundEl.innerHTML = '';
+  const { results } = await api('/api/devices/discover');
+  if (results.length === 0) {
+    resultEl.textContent = 'No badges found via mDNS — enter one\'s IP directly below instead (firmware mDNS advertising may not be flashed yet).';
+    return;
+  }
+  resultEl.textContent = '';
+  results.forEach((r) => foundEl.appendChild(renderDiscoveredRow(r)));
+});
+
+function renderDiscoveredRow(r) {
+  const row = document.createElement('div');
+  row.className = 'card-row';
+  const info = document.createElement('div');
+  info.className = 'card-info';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'card-title';
+  titleEl.textContent = r.name || r.host;
+  info.appendChild(titleEl);
+  const subEl = document.createElement('div');
+  subEl.className = 'card-sub';
+  subEl.textContent = `${r.host}:${r.port}`;
+  info.appendChild(subEl);
+  row.appendChild(info);
+  const btn = document.createElement('button');
+  btn.textContent = 'Add';
+  btn.addEventListener('click', () => goToPairStep({ host: r.host, port: r.port, name: r.name || r.host }));
+  row.appendChild(btn);
+  return row;
+}
+
+document.getElementById('add-device-manual-btn').addEventListener('click', () => {
+  const host = document.getElementById('add-device-manual-host').value.trim();
+  const port = Number(document.getElementById('add-device-manual-port').value) || 80;
+  if (!host) { document.getElementById('add-device-scan-result').textContent = 'Enter the badge\'s IP first.'; return; }
+  goToPairStep({ host, port, name: host });
+});
+
+let addDeviceTarget = null;
+
+function goToPairStep(target) {
+  addDeviceTarget = target;
+  document.getElementById('add-device-discover-step').style.display = 'none';
+  document.getElementById('add-device-pair-step').style.display = '';
+  document.getElementById('add-device-pair-target').textContent = `${target.host}:${target.port}`;
+  document.getElementById('add-device-code-input').value = '';
+  document.getElementById('add-device-name-input').value = target.name;
+  document.getElementById('add-device-pair-result').textContent = '';
+}
+
+document.getElementById('add-device-pair-back-btn').addEventListener('click', () => {
+  document.getElementById('add-device-discover-step').style.display = '';
+  document.getElementById('add-device-pair-step').style.display = 'none';
+});
+
+document.getElementById('add-device-pair-btn').addEventListener('click', async () => {
+  const code = document.getElementById('add-device-code-input').value.trim();
+  const name = document.getElementById('add-device-name-input').value.trim();
+  const resultEl = document.getElementById('add-device-pair-result');
+  if (!code) { resultEl.textContent = 'Enter the 6-digit code shown on the badge.'; return; }
+  resultEl.textContent = 'Pairing…';
+  try {
+    await api('/api/devices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: addDeviceTarget.host, port: addDeviceTarget.port, code, name: name || addDeviceTarget.host }),
+    });
+    showDevicesView('list');
+    loadDevices();
+  } catch (e) {
+    resultEl.textContent = `Failed: ${e.message}`;
+  }
+});
+
+async function openDeviceDetail(id) {
+  currentDeviceId = id;
+  currentTab = 'tiles';
+  showDevicesView('detail');
+  updateDeviceTabButtons();
+  const devices = await loadDevices();
+  const d = devices.find((x) => x.id === id);
+  if (d) renderDeviceDetailHeader(d);
+  renderDeviceTab();
+}
+
+document.getElementById('device-detail-back-btn').addEventListener('click', () => {
+  currentDeviceId = null;
+  showDevicesView('list');
+  loadDevices();
+});
+
+function renderDeviceDetailHeader(d) {
+  const el = document.getElementById('device-detail-header');
+  el.innerHTML = '';
+  const title = document.createElement('h3');
+  title.textContent = d.name;
+  el.appendChild(title);
+  const status = document.createElement('div');
+  status.className = 'status-line ' + (d.connected ? 'ok' : 'warn');
+  status.textContent = [
+    d.connected ? 'Connected' : 'Offline',
+    `last push ${timeAgo(d.lastPushAt)}`,
+    d.firmwareVersion ? `v${d.firmwareVersion}` : null,
+    d.ip || null,
+  ].filter(Boolean).join(' · ');
+  el.appendChild(status);
+  if (d.lastError) {
+    const err = document.createElement('div');
+    err.className = 'status-line err';
+    err.textContent = `Last push error: ${d.lastError}`;
+    el.appendChild(err);
+  }
+}
+
+document.querySelectorAll('.device-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    currentTab = btn.dataset.tab;
+    updateDeviceTabButtons();
+    renderDeviceTab();
+  });
+});
+
+function updateDeviceTabButtons() {
+  document.querySelectorAll('.device-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === currentTab);
+  });
+  document.getElementById('device-tab-tiles').style.display = currentTab === 'tiles' ? '' : 'none';
+  document.getElementById('device-tab-display').style.display = currentTab === 'display' ? '' : 'none';
+  document.getElementById('device-tab-advanced').style.display = currentTab === 'advanced' ? '' : 'none';
+}
+
+function renderDeviceTab() {
+  if (currentTab === 'tiles') renderTilesTab();
+  else if (currentTab === 'display') renderDisplayTab();
+  else renderAdvancedTab();
+}
+
+// Tiles tab (mockup screens 04/07): this device's own tile list — add,
+// remove, or copy wholesale from another device. addDeviceTile()/
+// removeDeviceTile() (devices.mjs) are host-side bookkeeping only; the
+// actual push to this badge happens on plugin-runtime's own fan-out, not
+// from this call directly.
+async function renderTilesTab() {
+  const container = document.getElementById('device-tab-tiles');
+  container.innerHTML = 'loading…';
+  let detail;
+  try {
+    detail = await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/tiles`);
+  } catch (e) {
+    container.innerHTML = `<p class="status-line warn">Could not load tiles: ${e.message}</p>`;
+    return;
+  }
+  container.innerHTML = '';
+
+  const countRow = document.createElement('div');
+  countRow.className = 'row';
+  const label = document.createElement('span');
+  label.textContent = detail.curated ? 'Tiles' : 'Tiles (showing everything — not customized yet)';
+  countRow.appendChild(label);
+  const pill = document.createElement('span');
+  pill.className = 'pill ' + (detail.tiles.length >= 12 ? 'warn' : 'ok');
+  pill.textContent = `${detail.tiles.length} / 12 used`;
+  countRow.appendChild(pill);
+  container.appendChild(countRow);
+
+  if (detail.tiles.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'status-line';
+    p.textContent = 'No tiles yet — use "+ Add tile" below, or copy another device\'s set.';
+    container.appendChild(p);
+  }
+  detail.tiles.forEach((tile) => container.appendChild(renderDeviceTileRow(tile)));
+
+  const addRow = document.createElement('div');
+  addRow.className = 'row';
+  const addBtn = document.createElement('button');
+  addBtn.textContent = '+ Add tile';
+  addBtn.disabled = detail.tiles.length >= 12;
+  addRow.appendChild(addBtn);
+  container.appendChild(addRow);
+  const addForm = document.createElement('div');
+  addForm.id = 'device-add-tile-form';
+  container.appendChild(addForm);
+  addBtn.addEventListener('click', () => {
+    if (addForm.innerHTML) { addForm.innerHTML = ''; return; }
+    renderDeviceAddTileForm(addForm);
+  });
+
+  renderCopyTilesBlock(container, detail.tiles.length);
+}
+
+function renderDeviceTileRow(tile) {
+  const row = document.createElement('div');
+  row.className = 'card-row';
+  const info = document.createElement('div');
+  info.className = 'card-info';
+  const t = document.createElement('span');
+  t.className = 'card-title';
+  t.textContent = tile.label;
+  info.appendChild(t);
+  row.appendChild(info);
+  const removeBtn = document.createElement('button');
+  removeBtn.textContent = 'Remove';
+  removeBtn.addEventListener('click', async () => {
+    if (!confirm(`Remove "${tile.label}" from this device?`)) return;
+    removeBtn.disabled = true;
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/tiles/${encodeURIComponent(tile.id)}/remove`, { method: 'POST' });
+      renderTilesTab();
+      loadDevices();
+    } catch (e) {
+      alert(`Could not remove: ${e.message}`);
+      removeBtn.disabled = false;
+    }
+  });
+  row.appendChild(removeBtn);
+  return row;
+}
+
+// "Save setup time" (mockup screen 04) — wholesale-replaces this device's
+// tiles with another's, rather than a per-tile pick list.
+function renderCopyTilesBlock(container, currentCount) {
+  const others = lastDevices.filter((d) => d.id !== currentDeviceId);
+  if (others.length === 0) return;
+  const title = document.createElement('div');
+  title.className = 'section-title';
+  title.textContent = 'Save setup time';
+  container.appendChild(title);
+
+  const row = document.createElement('div');
+  row.className = 'row';
+  const select = document.createElement('select');
+  others.forEach((d) => {
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    opt.textContent = `${d.name} (${d.tileCount === null ? 'all' : d.tileCount} tiles)`;
+    select.appendChild(opt);
+  });
+  row.appendChild(select);
+  const copyBtn = document.createElement('button');
+  copyBtn.textContent = 'Copy tiles from this device';
+  row.appendChild(copyBtn);
+  container.appendChild(row);
+
+  const help = document.createElement('p');
+  help.className = 'helper status-line';
+  help.textContent = currentCount > 0
+    ? 'Replaces this device\'s current tiles with a copy of the selected device\'s. You can still edit them afterward.'
+    : '';
+  container.appendChild(help);
+
+  copyBtn.addEventListener('click', async () => {
+    if (currentCount > 0 && !confirm('Replace this device\'s current tiles with a copy of the selected device\'s?')) return;
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/copy-tiles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: select.value }),
+      });
+      renderTilesTab();
+      loadDevices();
+    } catch (e) {
+      alert(`Could not copy: ${e.message}`);
+    }
+  });
+}
+
+// Same "+ Add a card" flow 281ee5a2/a82205d6 built for the single-badge
+// Cards page, scoped to one device's own 12 tiles instead of a global list
+// — see devices.mjs's addDeviceTile() for the pluginId/value/settings
+// branches this submits into.
+function renderDeviceAddTileForm(container) {
+  container.innerHTML = '';
+  const picker = document.createElement('div');
+  picker.className = 'add-card-picker';
+  const detail = document.createElement('div');
+  for (const plugin of lastFeeds) {
+    const btn = document.createElement('button');
+    btn.textContent = plugin.label;
+    btn.addEventListener('click', () => {
+      picker.querySelectorAll('button').forEach((b) => b.classList.remove('selected'));
+      btn.classList.add('selected');
+      renderDeviceAddTileDetail(detail, plugin);
+    });
+    picker.appendChild(btn);
+  }
+  container.appendChild(picker);
+  container.appendChild(detail);
+}
+
+function renderDeviceAddTileDetail(detail, plugin) {
+  detail.innerHTML = '';
+  const feedState = lastFeeds.find((f) => f.id === plugin.id);
+  const alreadyOn = !!feedState?.config.enabled;
 
   const title = document.createElement('p');
   title.innerHTML = `<strong>Add: ${plugin.label}</strong>`;
   detail.appendChild(title);
 
-  if (alreadyOn) {
-    // Multi-instance feed (stocks, world clock) already has at least one
-    // card — this is addCardValue's one-value-at-a-time flow, same as the
-    // badge's own layout editor "+ Add" (Nexus 281ee5a2).
+  async function submit(body) {
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/tiles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pluginId: plugin.id, ...body }),
+      });
+      document.getElementById('device-add-tile-form').innerHTML = '';
+      renderTilesTab();
+      loadDevices();
+      return null;
+    } catch (e) {
+      return e.message;
+    }
+  }
+
+  if (alreadyOn && typeof ADD_VALUE_LABEL[plugin.id] === 'string') {
+    // Multi-instance feed (stocks, world clock) — one-value-at-a-time,
+    // same as the badge's own layout editor "+ Add" (Nexus 281ee5a2).
     const row = document.createElement('div');
     row.className = 'row';
     row.innerHTML = `<label>${ADD_VALUE_LABEL[plugin.id]} <input type="text" data-role="add-value"></label><button data-role="submit">Add</button>`;
@@ -226,26 +478,32 @@ function renderAddCardForm(plugin) {
     row.querySelector('[data-role="submit"]').addEventListener('click', async () => {
       const value = row.querySelector('[data-role="add-value"]').value.trim();
       if (!value) return;
-      try {
-        await api('/api/cards/add', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pluginId: plugin.id, value }),
-        });
-        closeAddCardForm();
-        loadState();
-      } catch (e) {
-        resultEl.textContent = e.message;
-      }
+      const err = await submit({ value });
+      if (err) resultEl.textContent = err;
     });
     detail.appendChild(row);
     detail.appendChild(resultEl);
     return;
   }
 
-  // Not enabled yet — this card's settings form doubles as "turn the feed
-  // on": the same settingsSchema the Feeds page renders per-field, just
-  // submitted as one enable+settings call instead of one field at a time.
+  if (alreadyOn) {
+    // Single-instance feed, already enabled somewhere — nothing new to
+    // configure, just attach its one existing card to this device too.
+    const resultEl = document.createElement('div');
+    resultEl.className = 'result';
+    const submitBtn = document.createElement('button');
+    submitBtn.textContent = `Add ${plugin.label} to this device`;
+    submitBtn.addEventListener('click', async () => {
+      const err = await submit({});
+      if (err) resultEl.textContent = err;
+    });
+    detail.appendChild(submitBtn);
+    detail.appendChild(resultEl);
+    return;
+  }
+
+  // Not enabled anywhere yet — this card's settings form doubles as "turn
+  // the feed on", same as the old global add-card form.
   const settings = {};
   for (const setting of plugin.settingsSchema) {
     if (setting.type === 'stock-symbols') continue; // stocks starts empty, add its first symbol after enabling below
@@ -257,54 +515,398 @@ function renderAddCardForm(plugin) {
     settings[setting.key] = initial;
     detail.appendChild(row);
   }
-
   const resultEl = document.createElement('div');
   resultEl.className = 'result';
   const submitBtn = document.createElement('button');
   submitBtn.textContent = 'Add';
   submitBtn.addEventListener('click', async () => {
-    try {
-      await api('/api/cards/add', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pluginId: plugin.id, settings }),
-      });
-      closeAddCardForm();
-      await loadState();
+    const err = await submit({ settings });
+    if (err) resultEl.textContent = err;
+    else {
       const refreshed = lastFeeds.find((f) => f.id === plugin.id);
       if (refreshed && missingRequiredCredential(refreshed)) {
         alert(`${plugin.label} added — it needs an API key before it'll show real data. Scroll to Feeds below to add it.`);
       }
-    } catch (e) {
-      resultEl.textContent = e.message;
     }
   });
   detail.appendChild(submitBtn);
   detail.appendChild(resultEl);
 }
 
-document.getElementById('add-card-btn').addEventListener('click', () => {
-  const wrapper = document.getElementById('add-card-form');
-  if (wrapper.style.display !== 'none') { closeAddCardForm(); return; }
-  wrapper.style.display = '';
-  wrapper.innerHTML = '';
-  const picker = document.createElement('div');
-  picker.className = 'add-card-picker';
-  for (const plugin of lastFeeds) {
-    const btn = document.createElement('button');
-    btn.textContent = plugin.label;
-    btn.addEventListener('click', () => {
-      picker.querySelectorAll('button').forEach((b) => b.classList.remove('selected'));
-      btn.classList.add('selected');
-      renderAddCardForm(plugin);
-    });
-    picker.appendChild(btn);
+// Display tab (mockup screen 05): brightness + night-mode schedule.
+// nightMode.stayDimmed is the firmware's own distinction (QACode_27's
+// SleepManager) between "Dim to X%" (stayDimmed: true, holds at dimPercent
+// for the whole window) and "Screen off" (stayDimmed: false) — not this
+// app's own invention, see badge-client.mjs's setSleepConfig() comment.
+async function renderDisplayTab() {
+  const container = document.getElementById('device-tab-display');
+  const d = lastDevices.find((x) => x.id === currentDeviceId);
+  container.innerHTML = '';
+  if (!d) { container.innerHTML = '<p class="status-line warn">Device not found.</p>'; return; }
+
+  const display = d.display || { brightness: null, nightMode: { enabled: false, dimPercent: 10, stayDimmed: true, startHour: 22, endHour: 7 } };
+  const nm = display.nightMode || {};
+
+  const brightTitle = document.createElement('div');
+  brightTitle.className = 'section-title';
+  brightTitle.textContent = 'Brightness';
+  container.appendChild(brightTitle);
+
+  const brightRow = document.createElement('div');
+  brightRow.className = 'row';
+  brightRow.innerHTML = `
+    <label>Brightness (%) <input type="number" min="1" max="100" id="display-brightness-input" placeholder="unset" style="width:5em"></label>
+    <button id="display-brightness-save-btn">Save</button>
+  `;
+  container.appendChild(brightRow);
+  brightRow.querySelector('#display-brightness-input').value = display.brightness ?? '';
+  const brightResult = document.createElement('div');
+  brightResult.className = 'result';
+  container.appendChild(brightResult);
+  brightRow.querySelector('#display-brightness-save-btn').addEventListener('click', async () => {
+    const value = Number(brightRow.querySelector('#display-brightness-input').value);
+    if (!value || value < 1 || value > 100) { brightResult.textContent = 'Enter 1-100.'; return; }
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/display`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ brightness: value }),
+      });
+      brightResult.textContent = 'Saved.';
+      loadDevices();
+    } catch (e) {
+      brightResult.textContent = `Failed: ${e.message}`;
+    }
+  });
+
+  const nightTitle = document.createElement('div');
+  nightTitle.className = 'section-title';
+  nightTitle.textContent = 'Night Mode';
+  container.appendChild(nightTitle);
+
+  const nightWrap = document.createElement('div');
+  nightWrap.innerHTML = `
+    <label style="flex-direction:row;align-items:center;gap:0.4rem">
+      <input type="checkbox" id="night-enabled-input" ${nm.enabled ? 'checked' : ''}> Dim or turn off between set hours
+    </label>
+    <div class="row">
+      <label style="flex-direction:row;align-items:center;gap:0.3rem">
+        <input type="radio" name="night-style" value="dim" ${nm.stayDimmed !== false ? 'checked' : ''}> Dim to
+        <input type="number" min="1" max="100" id="night-dim-input" value="${nm.dimPercent ?? 10}" style="width:4em"> %
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:0.3rem">
+        <input type="radio" name="night-style" value="off" ${nm.stayDimmed === false ? 'checked' : ''}> Screen off
+      </label>
+    </div>
+    <div class="row">
+      <label>Start hour (0-23) <input type="number" min="0" max="23" id="night-start-input" value="${nm.startHour ?? 22}" style="width:4em"></label>
+      <label>End hour (0-23) <input type="number" min="0" max="23" id="night-end-input" value="${nm.endHour ?? 7}" style="width:4em"></label>
+      <button id="night-save-btn">Save</button>
+    </div>
+    <p class="helper status-line">The schedule runs on the badge itself, so it keeps working if this app is closed. This just turns it on and sets the levels remotely.</p>
+  `;
+  container.appendChild(nightWrap);
+  const nightResult = document.createElement('div');
+  nightResult.className = 'result';
+  container.appendChild(nightResult);
+
+  nightWrap.querySelector('#night-save-btn').addEventListener('click', async () => {
+    const enabled = nightWrap.querySelector('#night-enabled-input').checked;
+    const stayDimmed = nightWrap.querySelector('input[name="night-style"]:checked').value === 'dim';
+    const dimPercent = Number(nightWrap.querySelector('#night-dim-input').value) || 10;
+    const startHour = Number(nightWrap.querySelector('#night-start-input').value);
+    const endHour = Number(nightWrap.querySelector('#night-end-input').value);
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/display`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nightMode: { enabled, stayDimmed, dimPercent, startHour, endHour } }),
+      });
+      nightResult.textContent = 'Saved.';
+      loadDevices();
+    } catch (e) {
+      nightResult.textContent = `Failed: ${e.message}`;
+    }
+  });
+}
+
+// Advanced tab (mockup screen 06): rename, Change Wi-Fi, firmware
+// (desk-only — see loadDeviceOtaStatus()'s own comment), factory reset,
+// remove device.
+function renderAdvancedTab() {
+  const container = document.getElementById('device-tab-advanced');
+  container.innerHTML = '';
+  const d = lastDevices.find((x) => x.id === currentDeviceId);
+  if (!d) { container.innerHTML = '<p class="status-line warn">Device not found.</p>'; return; }
+
+  const networkTitle = document.createElement('div');
+  networkTitle.className = 'section-title';
+  networkTitle.textContent = 'Device';
+  container.appendChild(networkTitle);
+
+  const renameRow = document.createElement('div');
+  renameRow.className = 'row';
+  renameRow.innerHTML = '<label>Device name <input type="text" id="device-rename-input" maxlength="32"></label><button id="device-rename-save-btn">Save</button>';
+  container.appendChild(renameRow);
+  renameRow.querySelector('#device-rename-input').value = d.name;
+  const renameResult = document.createElement('div');
+  renameResult.className = 'result';
+  container.appendChild(renameResult);
+  renameRow.querySelector('#device-rename-save-btn').addEventListener('click', async () => {
+    const name = renameRow.querySelector('#device-rename-input').value.trim();
+    if (!name) { renameResult.textContent = 'Name cannot be empty.'; return; }
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/rename`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+      });
+      renameResult.textContent = 'Renamed.';
+      const devices = await loadDevices();
+      const updated = devices.find((x) => x.id === currentDeviceId);
+      if (updated) renderDeviceDetailHeader(updated);
+    } catch (e) {
+      renameResult.textContent = `Failed: ${e.message}`;
+    }
+  });
+
+  const networkTitle2 = document.createElement('div');
+  networkTitle2.className = 'section-title';
+  networkTitle2.textContent = 'Network';
+  container.appendChild(networkTitle2);
+
+  const wifiRow = document.createElement('div');
+  wifiRow.className = 'row';
+  wifiRow.innerHTML = `
+    <label>New Wi-Fi network (SSID) <input type="text" id="device-wifi-ssid-input" maxlength="32"></label>
+    <label>Password <input type="password" id="device-wifi-password-input" maxlength="64"></label>
+    <button id="device-wifi-save-btn">Change Wi-Fi</button>
+  `;
+  container.appendChild(wifiRow);
+  const wifiResult = document.createElement('div');
+  wifiResult.className = 'result';
+  container.appendChild(wifiResult);
+  wifiRow.querySelector('#device-wifi-save-btn').addEventListener('click', () => {
+    changeDeviceWifiFlow(currentDeviceId, wifiRow, wifiResult);
+  });
+
+  const otaTitle = document.createElement('div');
+  otaTitle.className = 'section-title';
+  otaTitle.textContent = 'Firmware';
+  container.appendChild(otaTitle);
+  const otaSection = document.createElement('div');
+  if (currentDeviceId === 'desk') {
+    otaSection.innerHTML = `
+      <div class="status-line" id="device-ota-status"></div>
+      <div class="row" id="device-ota-actions" style="display:none">
+        <button id="device-ota-check-btn">Check for update</button>
+        <button id="device-ota-update-btn" style="display:none">Update now</button>
+      </div>
+    `;
+    container.appendChild(otaSection);
+    loadDeviceOtaStatus();
+    otaSection.querySelector('#device-ota-check-btn').addEventListener('click', deviceOtaCheck);
+    otaSection.querySelector('#device-ota-update-btn').addEventListener('click', deviceOtaUpdate);
+  } else {
+    otaSection.innerHTML = '<p class="status-line">Firmware update checks aren\'t wired up for non-Desk devices yet — update this badge from its own on-device menu instead.</p>';
+    container.appendChild(otaSection);
   }
-  const detail = document.createElement('div');
-  detail.id = 'add-card-detail';
-  wrapper.appendChild(picker);
-  wrapper.appendChild(detail);
-});
+
+  const dangerTitle = document.createElement('div');
+  dangerTitle.className = 'section-title';
+  dangerTitle.textContent = 'Danger Zone';
+  container.appendChild(dangerTitle);
+
+  const resetRow = document.createElement('div');
+  resetRow.className = 'row';
+  resetRow.innerHTML = '<button id="device-factory-reset-btn" class="danger">Factory reset</button>';
+  container.appendChild(resetRow);
+  const resetConfirm = document.createElement('div');
+  resetConfirm.style.display = 'none';
+  resetConfirm.innerHTML = `
+    <p class="status-line warn">This erases Wi-Fi, the device name, pairing, and all cards on this badge, then restarts it into first-run setup. This can't be undone.</p>
+    <div class="row">
+      <label>Type the device's current name to confirm <input type="text" id="device-factory-reset-input"></label>
+      <button id="device-factory-reset-confirm-btn" class="danger" disabled>Confirm factory reset</button>
+      <button id="device-factory-reset-cancel-btn">Cancel</button>
+    </div>
+  `;
+  container.appendChild(resetConfirm);
+  const resetResult = document.createElement('div');
+  resetResult.className = 'result';
+  container.appendChild(resetResult);
+
+  resetRow.querySelector('#device-factory-reset-btn').addEventListener('click', () => {
+    resetConfirm.style.display = '';
+    resetConfirm.querySelector('#device-factory-reset-input').value = '';
+    resetConfirm.querySelector('#device-factory-reset-confirm-btn').disabled = true;
+  });
+  resetConfirm.querySelector('#device-factory-reset-cancel-btn').addEventListener('click', () => {
+    resetConfirm.style.display = 'none';
+  });
+  resetConfirm.querySelector('#device-factory-reset-input').addEventListener('input', (e) => {
+    resetConfirm.querySelector('#device-factory-reset-confirm-btn').disabled = e.target.value !== d.name;
+  });
+  resetConfirm.querySelector('#device-factory-reset-confirm-btn').addEventListener('click', async () => {
+    const btn = resetConfirm.querySelector('#device-factory-reset-confirm-btn');
+    btn.disabled = true;
+    resetResult.textContent = 'Resetting — the badge is erasing its settings and will restart into first-run setup…';
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}/factory-reset`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: true }),
+      });
+      resetResult.textContent = 'Done.';
+      resetResult.className = 'result ok';
+      currentDeviceId = null;
+      showDevicesView('list');
+      loadDevices();
+    } catch (e) {
+      resetResult.textContent = `Failed: ${e.message}`;
+      resetResult.className = 'result warn';
+      btn.disabled = false;
+    }
+  });
+
+  const removeRow = document.createElement('div');
+  removeRow.className = 'row';
+  removeRow.innerHTML = '<button id="device-remove-btn" class="danger">Remove device</button>';
+  container.appendChild(removeRow);
+  const removeResult = document.createElement('div');
+  removeResult.className = 'result';
+  container.appendChild(removeResult);
+  removeRow.querySelector('#device-remove-btn').addEventListener('click', async () => {
+    if (!confirm(`Remove "${d.name}"? This revokes its pairing on the badge if it's reachable, or just forgets it here if not.`)) return;
+    try {
+      await api(`/api/devices/${encodeURIComponent(currentDeviceId)}`, { method: 'DELETE' });
+      currentDeviceId = null;
+      showDevicesView('list');
+      loadDevices();
+    } catch (e) {
+      removeResult.textContent = `Failed: ${e.message}`;
+    }
+  });
+}
+
+// Nexus 4c522109's Change-Wi-Fi polling flow, generalized by deviceId
+// (devices.mjs's changeDeviceWifi()/deviceWifiStatus() wrap the same
+// generic badge-client calls the single-badge version used).
+async function changeDeviceWifiFlow(deviceId, wifiRow, resultEl) {
+  const ssid = wifiRow.querySelector('#device-wifi-ssid-input').value;
+  const passwordInput = wifiRow.querySelector('#device-wifi-password-input');
+  const password = passwordInput.value;
+  if (!ssid.trim()) { resultEl.textContent = 'SSID cannot be empty.'; return; }
+  const btn = wifiRow.querySelector('#device-wifi-save-btn');
+  btn.disabled = true;
+  resultEl.textContent = `Telling the badge to try "${ssid}"…`;
+  resultEl.className = 'result';
+  try {
+    await api(`/api/devices/${encodeURIComponent(deviceId)}/wifi`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ssid, password }),
+    });
+  } catch (e) {
+    resultEl.textContent = `Failed: ${e.message}`;
+    btn.disabled = false;
+    return;
+  } finally {
+    passwordInput.value = '';
+  }
+
+  resultEl.textContent = `Badge is trying "${ssid}" — it will roll back automatically if it can't join within ~30s. Waiting…`;
+  const deadline = Date.now() + 40000;
+  let lastState = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const status = await api(`/api/devices/${encodeURIComponent(deviceId)}/wifi-status`);
+      lastState = status.state;
+      if (status.state === 'connected') {
+        resultEl.textContent = `Connected to "${status.currentSsid}".`;
+        resultEl.className = 'result ok';
+        btn.disabled = false;
+        loadDevices();
+        return;
+      }
+      if (status.state === 'rolled_back') {
+        resultEl.textContent = `Could not join "${ssid}" — rolled back to "${status.currentSsid}".`;
+        resultEl.className = 'result warn';
+        btn.disabled = false;
+        return;
+      }
+    } catch {
+      // Likely mid-switch — this host may be on the old network while the
+      // badge is now on the new one (or vice versa). Keep polling; the
+      // deadline below is what actually gives up.
+    }
+  }
+  resultEl.textContent = lastState === 'connecting'
+    ? `Still waiting on the badge after 40s — if it switched to "${ssid}" and this computer is on a different network now, re-add it from its new IP via Devices &gt; Add device.`
+    : 'Lost contact with the badge while it changed networks — if the new network is reachable from this computer, re-add it from its new IP via Devices &gt; Add device.';
+  resultEl.className = 'result warn';
+  btn.disabled = false;
+}
+
+// Firmware OTA (Nexus ad98fbf6) is still single-badge only — the legacy
+// /api/badge/ota-* routes always target cfg.badge ("desk"), and no
+// per-device equivalent exists yet (out of this ticket's scope — see its
+// own "firmware: confirm nothing changes" note). Only rendered for "desk".
+async function loadDeviceOtaStatus() {
+  const statusEl = document.getElementById('device-ota-status');
+  const actionsEl = document.getElementById('device-ota-actions');
+  const updateBtn = document.getElementById('device-ota-update-btn');
+  if (!statusEl) return; // the buyer may have switched tabs/devices already
+  try {
+    const status = await api('/api/badge/ota-status');
+    actionsEl.style.display = '';
+    if (status.availableVersion) {
+      statusEl.textContent = `Firmware v${status.currentVersion} — update available: v${status.availableVersion}.`;
+      statusEl.className = 'status-line warn';
+      updateBtn.textContent = `Update now (v${status.availableVersion})`;
+      updateBtn.style.display = '';
+    } else if (status.checking) {
+      statusEl.textContent = `Firmware v${status.currentVersion} — checking for updates…`;
+      statusEl.className = 'status-line';
+      updateBtn.style.display = 'none';
+    } else {
+      statusEl.textContent = `Firmware v${status.currentVersion} — up to date.`;
+      statusEl.className = 'status-line ok';
+      updateBtn.style.display = 'none';
+    }
+  } catch {
+    actionsEl.style.display = 'none';
+    statusEl.textContent = '';
+  }
+}
+
+async function deviceOtaCheck() {
+  const statusEl = document.getElementById('device-ota-status');
+  statusEl.textContent = 'Checking for updates…';
+  statusEl.className = 'status-line';
+  try {
+    await api('/api/badge/ota-check', { method: 'POST' });
+    setTimeout(loadDeviceOtaStatus, 3000);
+  } catch (e) {
+    statusEl.textContent = `Check failed: ${e.message}`;
+    statusEl.className = 'status-line warn';
+  }
+}
+
+async function deviceOtaUpdate() {
+  const statusEl = document.getElementById('device-ota-status');
+  const btn = document.getElementById('device-ota-update-btn');
+  if (!confirm('Install this update on the badge now? It will be unusable for a minute or two while it downloads, flashes, and restarts.')) {
+    return;
+  }
+  btn.disabled = true;
+  statusEl.textContent = 'Installing — the badge screen will show progress. Waiting for it to come back on the new version (up to ~4 min)…';
+  statusEl.className = 'status-line';
+  try {
+    const result = await api('/api/badge/ota-update', { method: 'POST' });
+    statusEl.textContent = `Update installed and confirmed: badge is now running ${result.currentVersion}.`;
+    statusEl.className = 'status-line ok';
+  } catch (e) {
+    statusEl.textContent = `Update failed: ${e.message}`;
+    statusEl.className = 'status-line warn';
+  } finally {
+    btn.disabled = false;
+    setTimeout(loadDeviceOtaStatus, 10000);
+  }
+}
 
 // Nexus b1ad1a04: this app's own update check (vs. the badge firmware's,
 // above) — GitHub Releases only, check-and-prompt, never a silent
@@ -324,53 +926,6 @@ async function loadSelfUpdateStatus() {
     }
   } catch {
     banner.style.display = 'none';
-  }
-}
-
-function renderBadge(badge) {
-  const el = document.getElementById('badge-status');
-  if (badge.paired) {
-    el.textContent = `Paired with ${badge.host}:${badge.port}.`;
-    el.className = 'status-line ok';
-    document.getElementById('badge-host').value = badge.host;
-    document.getElementById('badge-port').value = badge.port;
-  } else {
-    el.textContent = 'Not paired yet — on the badge, open Cards and press Pair, then enter the badge’s IP and the 6-digit code shown here.';
-    el.className = 'status-line warn';
-  }
-}
-
-// Nexus ad98fbf6: the badge's own OTA status (current version, plus
-// whatever its OtaWorker last found during its 6h background check or an
-// explicit "Check for update" click below), re-fetched every loadState()
-// tick (same 10s loop below) once the badge is paired.
-async function loadOtaStatus() {
-  const statusEl = document.getElementById('badge-ota-status');
-  const actionsEl = document.getElementById('badge-ota-actions');
-  const updateBtn = document.getElementById('ota-update-btn');
-  try {
-    const status = await api('/api/badge/ota-status');
-    actionsEl.style.display = '';
-    if (status.availableVersion) {
-      statusEl.textContent = `Firmware v${status.currentVersion} — update available: v${status.availableVersion}.`;
-      statusEl.className = 'status-line warn';
-      updateBtn.textContent = `Update now (v${status.availableVersion})`;
-      updateBtn.style.display = '';
-    } else if (status.checking) {
-      statusEl.textContent = `Firmware v${status.currentVersion} — checking for updates…`;
-      statusEl.className = 'status-line';
-      updateBtn.style.display = 'none';
-    } else {
-      statusEl.textContent = `Firmware v${status.currentVersion} — up to date.`;
-      statusEl.className = 'status-line ok';
-      updateBtn.style.display = 'none';
-    }
-  } catch (e) {
-    // Badge briefly unreachable (asleep, rebooting, off Wi-Fi) shouldn't
-    // nuke the rest of the page — just go quiet about OTA until it
-    // answers again on the next loadState() tick.
-    actionsEl.style.display = 'none';
-    statusEl.textContent = '';
   }
 }
 
@@ -668,192 +1223,6 @@ function renderFeed(feed, sortedFeeds, index) {
   div.appendChild(body);
   return div;
 }
-
-document.getElementById('pair-btn').addEventListener('click', async () => {
-  const host = document.getElementById('badge-host').value.trim();
-  const port = Number(document.getElementById('badge-port').value) || 80;
-  const code = document.getElementById('badge-code').value.trim();
-  const resultEl = document.getElementById('pair-result');
-  resultEl.textContent = 'pairing…';
-  try {
-    await api('/api/badge/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host, port, code }) });
-    resultEl.textContent = 'Paired.';
-    document.getElementById('badge-code').value = ''; // one-time code — never leave it sitting in the field
-    loadState();
-  } catch (e) {
-    resultEl.textContent = `Failed: ${e.message}`;
-  }
-});
-
-document.getElementById('discover-btn').addEventListener('click', async () => {
-  const resultEl = document.getElementById('pair-result');
-  resultEl.textContent = 'searching the local network (3s)…';
-  const { results } = await api('/api/badge/discover');
-  if (results.length === 0) {
-    resultEl.textContent = 'No badge found via mDNS — enter its IP directly instead (firmware mDNS advertising may not be flashed yet).';
-    return;
-  }
-  document.getElementById('badge-host').value = results[0].host;
-  document.getElementById('badge-port').value = results[0].port;
-  resultEl.textContent = `Found ${results[0].host}:${results[0].port} — enter the 6-digit code shown on the badge (Cards > Pair) and click Pair.`;
-});
-
-document.getElementById('ota-check-btn').addEventListener('click', async () => {
-  const statusEl = document.getElementById('badge-ota-status');
-  statusEl.textContent = 'Checking for updates…';
-  statusEl.className = 'status-line';
-  try {
-    await api('/api/badge/ota-check', { method: 'POST' });
-    // Non-blocking on the badge's side — give its manifest GET a moment
-    // to land before polling the result instead of racing it.
-    setTimeout(loadOtaStatus, 3000);
-  } catch (e) {
-    statusEl.textContent = `Check failed: ${e.message}`;
-    statusEl.className = 'status-line warn';
-  }
-});
-
-document.getElementById('ota-update-btn').addEventListener('click', async () => {
-  const statusEl = document.getElementById('badge-ota-status');
-  const btn = document.getElementById('ota-update-btn');
-  if (!confirm('Install this update on the badge now? It will be unusable for a minute or two while it downloads, flashes, and restarts.')) {
-    return;
-  }
-  btn.disabled = true;
-  statusEl.textContent = 'Installing — the badge screen will show progress. Waiting for it to come back on the new version (up to ~4 min)…';
-  statusEl.className = 'status-line';
-  try {
-    const result = await api('/api/badge/ota-update', { method: 'POST' });
-    statusEl.textContent = `Update installed and confirmed: badge is now running ${result.currentVersion}.`;
-    statusEl.className = 'status-line ok';
-  } catch (e) {
-    statusEl.textContent = `Update failed: ${e.message}`;
-    statusEl.className = 'status-line warn';
-  } finally {
-    btn.disabled = false;
-    // Give a restart time to actually finish before re-polling status.
-    setTimeout(loadOtaStatus, 10000);
-  }
-});
-
-document.getElementById('device-rename-btn').addEventListener('click', async () => {
-  const name = document.getElementById('device-name-input').value.trim();
-  const resultEl = document.getElementById('device-rename-result');
-  if (!name) { resultEl.textContent = 'Name cannot be empty.'; return; }
-  resultEl.textContent = 'Renaming…';
-  try {
-    await api('/api/device', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-    resultEl.textContent = 'Renamed.';
-    loadDevice();
-  } catch (e) {
-    resultEl.textContent = `Failed: ${e.message}`;
-  }
-});
-
-// Nexus 4c522109 section A1: kick off the badge's own async connect/
-// rollback, then poll /api/wifi-status until it resolves one way or the
-// other (the badge replied before it even started trying, so there's
-// nothing to await on the POST itself — see badge-client.mjs's
-// changeWifi()). The password field is cleared the instant it's sent,
-// win or lose — it's never kept around in the DOM longer than the
-// request that needed it.
-document.getElementById('wifi-change-btn').addEventListener('click', async () => {
-  // Nexus 4c522109 (Codex review finding): sent verbatim, not trimmed — an
-  // SSID with a leading/trailing space is a different network than its
-  // trimmed form, so trimming here would have the badge try (and roll
-  // back from) a network the user never typed. .trim() is only for the
-  // emptiness check below.
-  const ssid = document.getElementById('wifi-ssid-input').value;
-  const passwordInput = document.getElementById('wifi-password-input');
-  const password = passwordInput.value;
-  const resultEl = document.getElementById('wifi-change-result');
-  if (!ssid.trim()) { resultEl.textContent = 'SSID cannot be empty.'; return; }
-
-  const btn = document.getElementById('wifi-change-btn');
-  btn.disabled = true;
-  resultEl.textContent = `Telling the badge to try "${ssid}"…`;
-  resultEl.className = 'result';
-  try {
-    await api('/api/wifi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ssid, password }) });
-  } catch (e) {
-    resultEl.textContent = `Failed: ${e.message}`;
-    btn.disabled = false;
-    return;
-  } finally {
-    passwordInput.value = '';
-  }
-
-  resultEl.textContent = `Badge is trying "${ssid}" — it will roll back automatically if it can't join within ~30s. Waiting…`;
-
-  // The badge may end up on a different network than this host entirely —
-  // a poll here can legitimately start failing partway through (connection
-  // refused/reset) the moment it switches away. That's not an error to
-  // alarm on; it just means this host can no longer reach it directly and
-  // mDNS re-discovery (Devices &gt; Find on network) is the next step.
-  const deadline = Date.now() + 40000;
-  let lastState = null;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 2000));
-    try {
-      const status = await api('/api/wifi-status');
-      lastState = status.state;
-      if (status.state === 'connected') {
-        resultEl.textContent = `Connected to "${status.currentSsid}".`;
-        resultEl.className = 'result ok';
-        btn.disabled = false;
-        loadState();
-        return;
-      }
-      if (status.state === 'rolled_back') {
-        resultEl.textContent = `Could not join "${ssid}" — rolled back to "${status.currentSsid}".`;
-        resultEl.className = 'result warn';
-        btn.disabled = false;
-        return;
-      }
-    } catch {
-      // Likely mid-switch — this host may be on the old network while the
-      // badge is now on the new one (or vice versa). Keep polling; the
-      // deadline below is what actually gives up.
-    }
-  }
-  resultEl.textContent = lastState === 'connecting'
-    ? `Still waiting on the badge after 40s — if it switched to "${ssid}" and this computer is on a different network now, use Devices &gt; Find on network (mDNS) to re-pair at its new address.`
-    : `Lost contact with the badge while it changed networks — if "${ssid}" is on a different network than this computer, use Devices &gt; Find on network (mDNS) above once you're on it too.`;
-  resultEl.className = 'result warn';
-  btn.disabled = false;
-});
-
-document.getElementById('factory-reset-btn').addEventListener('click', () => {
-  document.getElementById('factory-reset-confirm').style.display = '';
-  document.getElementById('factory-reset-confirm-input').value = '';
-  document.getElementById('factory-reset-confirm-btn').disabled = true;
-});
-
-document.getElementById('factory-reset-cancel-btn').addEventListener('click', () => {
-  document.getElementById('factory-reset-confirm').style.display = 'none';
-});
-
-document.getElementById('factory-reset-confirm-input').addEventListener('input', (e) => {
-  document.getElementById('factory-reset-confirm-btn').disabled = e.target.value !== currentDeviceName;
-});
-
-document.getElementById('factory-reset-confirm-btn').addEventListener('click', async () => {
-  const resultEl = document.getElementById('factory-reset-result');
-  const btn = document.getElementById('factory-reset-confirm-btn');
-  btn.disabled = true;
-  resultEl.textContent = 'Resetting — the badge is erasing its settings and will restart into first-run setup…';
-  try {
-    await api('/api/factory-reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: true }) });
-    resultEl.textContent = 'Done. The badge has returned to first-run setup — pair it again once it\'s back on your Wi-Fi.';
-    resultEl.className = 'result ok';
-    document.getElementById('factory-reset-confirm').style.display = 'none';
-    loadState();
-  } catch (e) {
-    resultEl.textContent = `Failed: ${e.message}`;
-    resultEl.className = 'result warn';
-    btn.disabled = false;
-  }
-});
 
 loadState();
 setInterval(loadState, 10000);

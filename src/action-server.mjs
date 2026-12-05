@@ -46,7 +46,8 @@
 
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { getBadgeToken } from './badge-client.mjs';
+import { getBadgeToken, getDeviceToken } from './badge-client.mjs';
+import { loadConfig, pairedDevices } from './config-store.mjs';
 import { log } from './logger.mjs';
 
 // Plain !== leaks timing info proportional to the matching prefix length.
@@ -58,6 +59,31 @@ function tokenMatches(supplied, expected) {
   const a = Buffer.from(supplied, 'utf8');
   const b = Buffer.from(expected, 'utf8');
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Nexus fc835411: each badge has always generated its OWN token at
+// pairing — a single-device install only ever had one to check, so one
+// getBadgeToken() compare was enough. With N paired devices, a tap/edit
+// from anybody but "desk" carries a token this host has never compared
+// against here before — check it against every paired device's token
+// instead of just one, and report back which device it was (server.mjs's
+// per-device "last push"/"connected" status has nothing to do with this
+// reverse channel, but logging which device a tap came from is worth
+// having regardless).
+async function matchDeviceToken(supplied) {
+  if (typeof supplied !== 'string' || !supplied) return null;
+  // Legacy single-token check first — the only path a pre-multi-device
+  // config (or a test fixture that only ever calls setBadgeToken(), never
+  // bothering with cfg.devices/cfg.badge.host) has any token at all.
+  const legacy = await getBadgeToken();
+  if (legacy && tokenMatches(supplied, legacy)) return 'desk';
+  const cfg = loadConfig();
+  for (const device of pairedDevices(cfg)) {
+    if (device.id === 'desk') continue; // already checked above
+    const token = await getDeviceToken(device.id);
+    if (token && tokenMatches(supplied, token)) return device.id;
+  }
+  return null;
 }
 
 async function readJsonBody(req) {
@@ -94,9 +120,9 @@ export function createActionServer(runtime) {
       return sendJson(res, 404, { error: 'not found' });
     }
 
-    const token = await getBadgeToken();
     const supplied = req.headers['x-auth-token'];
-    if (!token || typeof supplied !== 'string' || !tokenMatches(supplied, token)) {
+    const fromDeviceId = await matchDeviceToken(supplied);
+    if (!fromDeviceId) {
       log.info(`${kind} request from ${remote} rejected: bad or missing X-Auth-Token`);
       return sendJson(res, 401, { error: 'bad or missing X-Auth-Token' });
     }
