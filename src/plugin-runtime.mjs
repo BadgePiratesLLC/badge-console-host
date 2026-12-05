@@ -86,6 +86,13 @@ export class PluginRuntime {
     // same reasoning as this.cardOwner's own startup gap for a card whose
     // feed stays disabled (see reconcileOrphans()).
     this.devicePushedIds = new Map();
+    // deviceId -> Date.now() of the last successful push/removal, and ->
+    // {message, at} of the last failure — the Devices list's "last push"
+    // and "Offline" status (see server.mjs's GET /api/devices) read these
+    // rather than re-deriving them from devicePushedIds, which only knows
+    // CONTENT, not recency.
+    this.deviceLastPushAt = new Map();
+    this.deviceLastError = new Map();
     this.actionPort = actionPort; // told to the badge on every push, see action-server.mjs
     for (const p of plugins) {
       this.status.set(p.id, { lastSuccess: null, lastError: null, nextPollAt: null, cardCount: 0 });
@@ -285,6 +292,8 @@ export class PluginRuntime {
       if (pushedBefore) for (const id of ids) pushedBefore.delete(id);
       const token = await getDeviceToken(device.id);
       await pushCardRemovals(device.host, device.port, ids, { actionPort: this.actionPort, token });
+      this.deviceLastPushAt.set(device.id, Date.now());
+      this.deviceLastError.delete(device.id);
       log.info(`[${pluginId}] removed id(s) from device "${device.id}": ${ids.join(', ')}`);
     }));
     for (const o of outcomes) {
@@ -332,11 +341,22 @@ export class PluginRuntime {
           await pushCardRemovals(device.host, device.port, staleForDevice, { actionPort: this.actionPort, token });
         }
         this.devicePushedIds.set(key, nowIds);
+        this.deviceLastPushAt.set(device.id, Date.now());
+        this.deviceLastError.delete(device.id);
         return { deviceId: device.id, host: device.host, port: device.port, ok: true };
       } catch (e) {
+        this.deviceLastError.set(device.id, { message: e.message, at: Date.now() });
         return { deviceId: device.id, host: device.host, port: device.port, ok: false, error: e.message };
       }
     }));
+  }
+
+  /** deviceId -> { lastPushAt, lastError } — see the constructor's field comments. */
+  getDeviceStatus(deviceId) {
+    return {
+      lastPushAt: this.deviceLastPushAt.get(deviceId) || null,
+      lastError: this.deviceLastError.get(deviceId) || null,
+    };
   }
 
   /**

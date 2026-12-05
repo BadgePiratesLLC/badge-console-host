@@ -92,6 +92,19 @@ export function addCardValue(settings, value) {
   return { ...settings, cities: [...keys, city.key].join(',') };
 }
 
+// Nexus fc835411: pure — given the same raw input addCardValue() takes,
+// what id would it produce? Lets a device's own "+ Add tile" route
+// (server.mjs) tell "this city is already tracked globally, for some
+// OTHER device — just attach the existing card" apart from "nobody has
+// this city yet, actually grow the global settings," without needing to
+// call addCardValue() itself (which would reject the former as a
+// duplicate). Returns null for a value this plugin wouldn't recognize at
+// all, same resolution addCardValue()/editCardValue() already use.
+export function cardIdForValue(value) {
+  const city = findCity(value);
+  return city ? `worldclock-${city.key}` : null;
+}
+
 function findKeyIndex(settings, cardId) {
   const keys = parseCityKeys(settings);
   const idx = keys.findIndex((k) => `worldclock-${k}` === cardId);

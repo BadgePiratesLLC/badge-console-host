@@ -279,6 +279,15 @@ export function addCardValue(settings, value) {
   return { ...settings, symbols: [...symbols, cleaned].join(',') };
 }
 
+// Nexus fc835411: see worldclock.mjs's cardIdForValue() for why this
+// exists — lets the per-device "+ Add tile" route reuse an already-
+// tracked symbol (added for some other device) instead of calling
+// addCardValue() again and hitting its "already added" rejection.
+export function cardIdForValue(value) {
+  const cleaned = String(value || '').trim().toUpperCase();
+  return cleaned ? `stocks-${cleaned.toLowerCase()}` : null;
+}
+
 export async function poll(ctx) {
   const symbols = parseSymbols(ctx.settings);
   // Nexus 3647aa92 (PR10/PR11): zero symbols is a legitimate "buyer
