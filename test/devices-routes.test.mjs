@@ -568,3 +568,140 @@ test('POST /api/devices/:id/factory-reset leaves pairing intact when the badge e
 // the pre-existing /api/badge/discover it mirrors — see mdns.test.mjs for
 // unit coverage of the query/decode logic; an HTTP test here would just
 // eat the full 3s browse timeout for no extra coverage.
+
+// Nexus fc835411 (Codex P2): `tiles === null` means "everything,
+// unfiltered" (the pre-curation legacy default a migrated "desk" starts
+// with) — treating it as [] the first time any per-device tile mutation
+// touches an uncurated device either throws (removeDeviceTile, since []
+// never .includes() anything) or silently drops every pre-existing card
+// the device was already showing (addDeviceTile/copyTiles). These prove
+// the materialized-full-set fix across all three mutations.
+async function pairedLegacyDeskWithStockCard(t, hostPort) {
+  const badge = fakeBadge();
+  const badgePort = await listening(badge.server);
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  t.after(async () => {
+    await stop();
+    badge.server.closeAllConnections();
+    await new Promise((resolve) => badge.server.close(resolve));
+    updateConfig((cfg) => {
+      cfg.devices = {};
+      cfg.badge = { host: null, port: null, paired: false };
+      // Unlike cfg.devices/cfg.badge, feeds/cardOwner are never reset by
+      // any other helper in this file — left dirty, a stocks-goog this
+      // helper's caller adds on top of the AAPL seeded below would leak
+      // into every later test's "desk" (still uncurated) passthrough.
+      delete cfg.feeds.stocks;
+      delete cfg.cardOwner['stocks-aapl'];
+      delete cfg.cardOwner['stocks-goog'];
+    });
+  });
+  await fetch(`${base}/api/badge/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '000000' }),
+  });
+  await fetch(`${base}/api/feeds/stocks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, settings: { symbols: 'AAPL' } }),
+  });
+  // /api/feeds/:id enabling a feed only arms its scheduler (reschedule()),
+  // fire-and-forget — unlike the per-device tiles POST route (which always
+  // awaits one runOnce() itself), nothing here guarantees stocks-aapl is
+  // actually in cardOwner yet. /test forces one poll synchronously so the
+  // "pre-existing legacy card" this helper promises its caller is real by
+  // the time it returns, not a race against the scheduler's own timer.
+  await fetch(`${base}/api/feeds/stocks/test`, { method: 'POST' });
+  return { badge, base };
+}
+
+test('POST /api/devices/desk/tiles materializes the legacy (null) tile set before adding, so an existing card is not dropped', async (t) => {
+  const { base } = await pairedLegacyDeskWithStockCard(t, 48401);
+
+  // desk is still curated:false/null here — stocks-aapl shows via the
+  // unfiltered legacy passthrough, not a curated tiles array yet.
+  const before = await fetch(`${base}/api/devices/desk/tiles`).then((r) => r.json());
+  assert.equal(before.curated, false);
+
+  // First-ever per-device curation touch on desk: add a SECOND stock.
+  const res = await fetch(`${base}/api/devices/desk/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', value: 'GOOG' }),
+  });
+  assert.equal(res.status, 200);
+
+  const after = await fetch(`${base}/api/devices/desk/tiles`).then((r) => r.json());
+  assert.equal(after.curated, true);
+  const ids = after.tiles.map((t2) => t2.id);
+  assert.ok(ids.includes('stocks-aapl'), `expected the pre-existing legacy card to survive curation: ${JSON.stringify(ids)}`);
+  assert.ok(ids.includes('stocks-goog'));
+});
+
+test('POST /api/devices/desk/tiles/:cardId/remove can remove a legacy card on an uncurated device instead of always 400ing', async (t) => {
+  const { base } = await pairedLegacyDeskWithStockCard(t, 48402);
+
+  const removeRes = await fetch(`${base}/api/devices/desk/tiles/stocks-aapl/remove`, { method: 'POST' });
+  assert.equal(removeRes.status, 200, 'removing a legacy (pre-curation) tile must work, not 400 because [] never .includes() it');
+
+  const after = await fetch(`${base}/api/devices/desk/tiles`).then((r) => r.json());
+  assert.equal(after.curated, true);
+  assert.deepEqual(after.tiles, []);
+});
+
+test('POST /api/devices/:id/copy-tiles from an uncurated legacy "desk" copies its actual cards, not an empty list', async (t) => {
+  const { base } = await pairedLegacyDeskWithStockCard(t, 48403);
+  const { badge: badgeB, device: b } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badgeB]);
+
+  const copyRes = await fetch(`${base}/api/devices/${b.id}/copy-tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'desk' }),
+  });
+  assert.equal(copyRes.status, 200);
+  const { tiles } = await copyRes.json();
+  assert.deepEqual(tiles, ['stocks-aapl'], 'copying from a still-uncurated desk must hand over its actual card(s), not []');
+});
+
+test('POST /api/devices/:id/tiles attaches only the specific existing multi-instance card requested, not every card that feed produces', async (t) => {
+  const hostPort = 48404;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge: badgeA, device: a } = await pairedDevice(t, base, {}, 'Desk');
+  const { badge: badgeB, device: b } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badgeA, badgeB]);
+  t.after(() => updateConfig((cfg) => {
+    delete cfg.feeds.stocks;
+    delete cfg.cardOwner['stocks-aapl'];
+    delete cfg.cardOwner['stocks-goog'];
+  }));
+
+  // Device A ends up with two existing stocks cards globally tracked.
+  await fetch(`${base}/api/devices/${a.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', settings: { symbols: 'AAPL' } }),
+  });
+  await fetch(`${base}/api/devices/${a.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', value: 'GOOG' }),
+  });
+
+  // Device B (empty) asks for just the EXISTING AAPL card, not GOOG.
+  const res = await fetch(`${base}/api/devices/${b.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', value: 'AAPL' }),
+  });
+  assert.equal(res.status, 200);
+  const { addedIds } = await res.json();
+  assert.deepEqual(addedIds, ['stocks-aapl']);
+
+  const bTiles = await fetch(`${base}/api/devices/${b.id}/tiles`).then((r) => r.json());
+  const bIds = bTiles.tiles.map((t2) => t2.id);
+  assert.deepEqual(bIds, ['stocks-aapl'], `requesting AAPL must not also pull in GOOG: ${JSON.stringify(bIds)}`);
+});

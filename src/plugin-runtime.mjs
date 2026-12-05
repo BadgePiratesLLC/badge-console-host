@@ -433,9 +433,30 @@ export class PluginRuntime {
     if (!Array.isArray(liveCards)) return;
 
     const orphans = [];
+    // Nexus fc835411 (Codex P2): a curated device's (tiles !== null)
+    // removal of some id can fail to reach the badge before a host
+    // restart — devicePushedIds starts empty on every boot, so
+    // _pushToDevices()'s normal per-push diff has nothing to compare
+    // against and never notices the ghost. The owner-based orphan check
+    // below can't catch it either: the id is usually still legitimately
+    // owned by an enabled plugin, just excluded from THIS device's own
+    // tile list. Reconciled separately, before that check, so the fix
+    // never touches cardOwner/cardOverrides — other devices still showing
+    // the same id depend on those staying put.
+    const excludedHere = [];
     for (const card of liveCards) {
       const id = card && card.id;
       if (!id) continue;
+
+      const matchesHostPrefix = [...this.plugins.values()].some((p) =>
+        (p.cardIdPrefixes || [`${p.id}-`]).some((prefix) => id.startsWith(prefix)),
+      );
+
+      if (device.tiles !== null && !device.tiles.includes(id)) {
+        if (matchesHostPrefix) excludedHere.push(id);
+        continue;
+      }
+
       const ownerId = this.cardOwner.get(id);
       const ownerPlugin = ownerId ? this.plugins.get(ownerId) : null;
       const ownerEnabled = ownerPlugin
@@ -443,11 +464,19 @@ export class PluginRuntime {
         : false;
       if (ownerPlugin && ownerEnabled) continue; // that plugin's own first poll will settle it
 
-      const matchesHostPrefix = [...this.plugins.values()].some((p) =>
-        (p.cardIdPrefixes || [`${p.id}-`]).some((prefix) => id.startsWith(prefix)),
-      );
       if (matchesHostPrefix) orphans.push(id);
     }
+
+    if (excludedHere.length > 0) {
+      try {
+        const token = await getDeviceToken(device.id);
+        await pushCardRemovals(device.host, device.port, excludedHere, { actionPort: this.actionPort, token });
+        log.info(`startup reconcile: removed device "${device.id}"-excluded card id(s) not on its own curated tile list: ${excludedHere.join(', ')}`);
+      } catch (e) {
+        log.error(`startup reconcile: could not remove device-excluded id(s) from device "${device.id}": ${e.message}`);
+      }
+    }
+
     if (orphans.length === 0) return;
 
     updateConfig((c) => {

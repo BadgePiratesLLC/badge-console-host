@@ -190,11 +190,15 @@ export async function removeDevice(deviceId, runtime) {
 }
 
 /** Replaces `toDeviceId`'s tiles with a copy of `fromDeviceId`'s (mockup screen 04, "Copy tiles from another device"). */
-export function copyTiles(fromDeviceId, toDeviceId) {
+export function copyTiles(fromDeviceId, toDeviceId, runtime) {
   const cfg = loadConfig();
   const from = requireDevice(cfg, fromDeviceId);
   requireDevice(cfg, toDeviceId);
-  const tiles = from.tiles === null ? [] : [...from.tiles];
+  // `tiles === null` means "everything, unfiltered" (the pre-curation
+  // legacy default — see deviceTileDetails()'s identical materialization),
+  // not an empty device: copying "desk" before its first curation must
+  // hand over its full effective set, not wipe the destination.
+  const tiles = from.tiles === null ? [...runtime.cardOwner.keys()] : [...from.tiles];
   const overrides = {};
   for (const id of tiles) if (from.cardOverrides?.[id]) overrides[id] = { ...from.cardOverrides[id] };
   updateConfig((c) => {
@@ -224,7 +228,11 @@ export function reorderTiles(deviceId, orderedIds) {
 export async function addDeviceTile(deviceId, { pluginId, value, settings }, runtime) {
   const cfg = loadConfig();
   const device = requireDevice(cfg, deviceId);
-  const currentTiles = device.tiles === null ? [] : device.tiles;
+  // Same materialization as copyTiles()/removeDeviceTile(): `tiles === null`
+  // means "everything, unfiltered", not an empty slate — treating it as []
+  // here would let the very first Add tile on a migrated Desk replace its
+  // whole existing setup with just the one new feed's card(s).
+  const currentTiles = device.tiles === null ? [...runtime.cardOwner.keys()] : device.tiles;
   const plugin = runtime.plugins.get(pluginId);
   if (!plugin) throw new Error(`No such feed: "${pluginId}".`);
 
@@ -232,6 +240,7 @@ export async function addDeviceTile(deviceId, { pluginId, value, settings }, run
     [...runtime.cardOwner.entries()].filter(([, owner]) => owner === pluginId).map(([id]) => id),
   );
   const feedCfg = getFeedConfig(pluginId, { intervalSeconds: plugin.defaultIntervalSeconds });
+  let requestedId = null;
 
   if (!feedCfg.enabled) {
     updateConfig((c) => {
@@ -242,8 +251,13 @@ export async function addDeviceTile(deviceId, { pluginId, value, settings }, run
     });
     runtime.reschedule(pluginId);
   } else if (typeof plugin.addCardValue === 'function' && value) {
-    const existingId = typeof plugin.cardIdForValue === 'function' ? plugin.cardIdForValue(value) : null;
-    if (!existingId || !before.has(existingId)) {
+    // cardIdForValue() is a pure function of `value` (see stocks.mjs/
+    // worldclock.mjs) — it names the SAME id whether the card already
+    // exists or is about to be created, so it's the one and only id this
+    // request is actually asking for. Resolving it after handleAdd() too
+    // would risk grabbing some other id a concurrent request just minted.
+    requestedId = typeof plugin.cardIdForValue === 'function' ? plugin.cardIdForValue(value) : null;
+    if (!requestedId || !before.has(requestedId)) {
       await runtime.handleAdd(pluginId, value); // may throw a buyer-facing message (max reached, etc.) — propagate as-is
     }
   }
@@ -257,11 +271,20 @@ export async function addDeviceTile(deviceId, { pluginId, value, settings }, run
   // rather than waiting out this plugin's normal interval.
   await runtime.runOnce(pluginId);
   const afterIds = [...runtime.cardOwner.entries()].filter(([, owner]) => owner === pluginId).map(([id]) => id);
+  // A specific value was requested (requestedId set): attach only that one
+  // id, never every other id this feed happens to produce — a feed with
+  // several existing multi-instance cards (e.g. Tokyo + London worldclock)
+  // must not pull in the ones nobody asked for just because they're also
+  // "new to this device".
   const newIds = afterIds.filter((id) => !before.has(id));
-  const idsToAttach = (newIds.length > 0 ? newIds : afterIds).filter((id) => !currentTiles.includes(id));
+  const idsToAttach = requestedId
+    ? (currentTiles.includes(requestedId) ? [] : [requestedId])
+    : (newIds.length > 0 ? newIds : afterIds).filter((id) => !currentTiles.includes(id));
 
   if (idsToAttach.length === 0) {
-    throw new Error('Nothing new to add — this device already has every card this feed produces.');
+    throw new Error(requestedId
+      ? 'This device already has that card.'
+      : 'Nothing new to add — this device already has every card this feed produces.');
   }
   if (currentTiles.length + idsToAttach.length > MAX_TILES_PER_DEVICE) {
     throw new Error(`Not enough free tile slots on this device (need ${idsToAttach.length}, have ${MAX_TILES_PER_DEVICE - currentTiles.length}).`);
@@ -281,7 +304,10 @@ export async function addDeviceTile(deviceId, { pluginId, value, settings }, run
 export function removeDeviceTile(deviceId, cardId, runtime) {
   const cfg = loadConfig();
   const device = requireDevice(cfg, deviceId);
-  const tiles = device.tiles === null ? [] : device.tiles;
+  // Same materialization as addDeviceTile()/copyTiles() — an uncurated
+  // device (tiles === null) shows every card this process knows about, so
+  // "remove" has to be able to find cardId among all of them, not [].
+  const tiles = device.tiles === null ? [...runtime.cardOwner.keys()] : device.tiles;
   if (!tiles.includes(cardId)) throw new Error(`Device "${deviceId}" does not have tile "${cardId}".`);
   updateConfig((c) => {
     c.devices[deviceId].tiles = tiles.filter((id) => id !== cardId);

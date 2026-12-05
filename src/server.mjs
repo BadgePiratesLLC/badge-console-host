@@ -702,7 +702,7 @@ async function handleApi(req, res, pathname) {
     const body = await readJsonBody(req);
     if (typeof body.from !== 'string' || !body.from) return sendJson(res, 400, { error: 'missing "from" device id' });
     try {
-      const result = copyTiles(body.from, deviceId);
+      const result = copyTiles(body.from, deviceId, runtime);
       return sendJson(res, 200, { ok: true, ...result });
     } catch (e) {
       return sendJson(res, /no such device/i.test(e.message) ? 404 : 400, { ok: false, error: e.message });

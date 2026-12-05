@@ -159,7 +159,7 @@ async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort, t
     // a card that's genuinely gone from one that came back for real while
     // a removal retry was still in its backoff.
     for (const c of cards) {
-      if (c && c.id && !c.remove) lastLivePushAt.set(c.id, Date.now());
+      if (c && c.id && !c.remove) lastLivePushAt.set(livePushKey(host, port, c.id), Date.now());
     }
     return { ok: true, status: res.status, body: text };
   } finally {
@@ -167,7 +167,15 @@ async function pushCardsNow(host, port, cards, { timeoutMs = 5000, actionPort, t
   }
 }
 
-const lastLivePushAt = new Map(); // cardId -> Date.now() of its last non-removal push
+// Nexus fc835411 (Codex P2): multiple devices can show the same card id —
+// without the host/port in the key, a live push of that id to Bedside
+// would supersede a pending removal on Desk that no newer push actually
+// reached. Keyed per-target, same as the request queues themselves.
+function livePushKey(host, port, id) {
+  return `${host}:${Number(port) || 80}|${id}`;
+}
+
+const lastLivePushAt = new Map(); // livePushKey(host,port,id) -> Date.now() of its last non-removal push to that target
 
 /**
  * POST a set of explicit `{ id, remove: true }` cards, retrying on
@@ -211,7 +219,7 @@ export async function pushCardRemovals(host, port, ids, { actionPort, retries = 
     // between the check and this attempt's turn on the wire.
     const result = await enqueueBadgeRequest(host, port, () => {
       pending = pending.filter((id) => {
-        const pushedAt = lastLivePushAt.get(id);
+        const pushedAt = lastLivePushAt.get(livePushKey(host, port, id));
         const supersededByNewerPush = pushedAt && pushedAt > requestedAt;
         if (supersededByNewerPush) {
           log.info(`card removal for id "${id}" skipped — a newer live push landed before this retry's turn.`);
