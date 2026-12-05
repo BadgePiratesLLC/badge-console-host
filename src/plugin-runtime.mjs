@@ -359,6 +359,15 @@ export class PluginRuntime {
     };
   }
 
+  /** Called by devices.mjs's removeDevice() — drops every in-memory trace of a device so a REUSED id (unlikely, but not impossible) starts clean. */
+  forgetDevice(deviceId) {
+    this.deviceLastPushAt.delete(deviceId);
+    this.deviceLastError.delete(deviceId);
+    for (const key of [...this.devicePushedIds.keys()]) {
+      if (key.startsWith(`${deviceId}:`)) this.devicePushedIds.delete(key);
+    }
+  }
+
   /**
    * Nexus 831d8e1a: a feed that gets disabled (or narrowed while already
    * disabled) never polls again, so _removeStaleIds()'s usual cleanup —

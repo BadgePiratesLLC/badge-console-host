@@ -1,0 +1,386 @@
+// Nexus fc835411 ("multiple desk consoles per home"): the new /api/devices*
+// routes — add/pair/rename/remove a device, copy tiles between devices,
+// per-device display (brightness + night mode), and per-device tile
+// add/remove. Same fakeBadge-over-a-real-port approach as
+// wifi-device.test.mjs/server-e2e.test.mjs; this file's own disjoint
+// port/account block must not collide with any other test file's.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setScratchHome } from './_helpers.mjs';
+
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bch-devices-routes-test-'));
+setScratchHome(scratch);
+
+process.env.BADGE_CONSOLE_ACTION_PORT = '48374';
+
+const { start, stop } = await import('../src/server.mjs');
+const { updateConfig } = await import('../src/config-store.mjs');
+
+function fakeBadge({ deviceToken = `tok-${Math.random().toString(36).slice(2)}`, deviceName = 'Console', sleep = { brightnessPct: 80, nightEnabled: false, nightStartHour: 22, nightEndHour: 7, nightDimPercent: 10, nightStayDimmed: false }, revokeBehavior = 'ok' } = {}) {
+  const requests = [];
+  const live = new Map();
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, token: req.headers['x-auth-token'], body });
+
+      if (req.method === 'POST' && req.url === '/pair') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: deviceToken }));
+        return;
+      }
+
+      if (req.headers['x-auth-token'] !== deviceToken) {
+        res.writeHead(401, { 'Content-Type': 'text/plain' });
+        res.end('bad token');
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/device') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ name: deviceName, firmwareVersion: '2.6.1', ip: '192.0.2.9' }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/device') {
+        const parsed = JSON.parse(body || '{}');
+        deviceName = parsed.name;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/sleep-config') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(sleep));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/sleep-config') {
+        const parsed = JSON.parse(body || '{}');
+        sleep = { ...sleep, ...parsed };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/revoke') {
+        if (revokeBehavior === 'not-supported') { res.writeHead(404); res.end(); return; }
+        if (revokeBehavior === 'drop') { req.socket.destroy(); return; }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/cards') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([...live.values()]));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/cards') {
+        const cards = JSON.parse(body || '[]');
+        for (const c of cards) {
+          if (c && c.remove) live.delete(c.id);
+          else if (c && c.id) live.set(c.id, { ...live.get(c.id), ...c });
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+        return;
+      }
+
+      res.writeHead(404); res.end();
+    });
+  });
+  return { server, requests, getName: () => deviceName };
+}
+
+async function listening(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return server.address().port;
+}
+
+// cfg.devices (unlike cfg.badge) grows one entry per pairNewDevice() call
+// rather than overwriting in place, so — same reasoning as server-e2e.
+// test.mjs's teardown() clearing cfg.badge — every test using this helper
+// must leave cfg.devices empty, or the NEXT test's GET /api/devices (and
+// any [0]/length assertion against it) sees every prior test's devices
+// too, not just its own.
+async function teardownAll(t, badges) {
+  t.after(async () => {
+    await stop();
+    for (const b of badges) {
+      b.server.closeAllConnections();
+      await new Promise((resolve) => b.server.close(resolve));
+    }
+    updateConfig((cfg) => { cfg.devices = {}; });
+  });
+}
+
+test('GET /api/devices is an empty list before anything is paired', async (t) => {
+  const hostPort = 48380;
+  await start(hostPort);
+  t.after(() => stop());
+  const res = await fetch(`http://127.0.0.1:${hostPort}/api/devices`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { devices: [] });
+});
+
+test('POST /api/devices pairs a brand-new device without touching cfg.badge/"desk"', async (t) => {
+  const badge = fakeBadge({ deviceName: 'Bedside Console' });
+  const badgePort = await listening(badge.server);
+  const hostPort = 48381;
+  await start(hostPort);
+  await teardownAll(t, [badge]);
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  const res = await fetch(`${base}/api/devices`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '111111', name: 'Bedside' }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.device.name, 'Bedside');
+  assert.notEqual(body.device.id, 'desk');
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices.length, 1);
+  const [d] = list.devices;
+  assert.equal(d.connected, true);
+  assert.equal(d.firmwareVersion, '2.6.1');
+  assert.equal(d.tileCount, 0);
+});
+
+test('POST /api/devices with a rejected pairing code is a 502, not a crash', async (t) => {
+  const badge = fakeBadge();
+  const badgePort = await listening(badge.server);
+  const hostPort = 48382;
+  await start(hostPort);
+  await teardownAll(t, [badge]);
+  const base = `http://127.0.0.1:${hostPort}`;
+
+  // The fake badge's /pair always "succeeds" with a token, so simulate a
+  // rejection the same way exchangePairCode() itself maps a bad host.
+  const res = await fetch(`${base}/api/devices`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: 1, code: '111111', name: 'Bedside' }),
+  });
+  assert.equal(res.status, 502);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+});
+
+test('POST /api/devices without host/code is a clean 400', async (t) => {
+  const hostPort = 48383;
+  await start(hostPort);
+  t.after(() => stop());
+  const res = await fetch(`http://127.0.0.1:${hostPort}/api/devices`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(res.status, 400);
+});
+
+async function pairedDevice(t, base, badgeOpts, name) {
+  const badge = fakeBadge(badgeOpts);
+  const badgePort = await listening(badge.server);
+  const res = await fetch(`${base}/api/devices`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host: '127.0.0.1', port: badgePort, code: '111111', name }),
+  });
+  const { device } = await res.json();
+  return { badge, device };
+}
+
+test('POST /api/devices/:id/rename updates both the host record and the badge', async (t) => {
+  const hostPort = 48384;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, { deviceName: 'Bedside Console' }, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}/rename`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Nightstand' }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(badge.getName(), 'Nightstand');
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices[0].name, 'Nightstand');
+});
+
+test('POST /api/devices/:id/rename on an unknown device is a 404', async (t) => {
+  const hostPort = 48385;
+  await start(hostPort);
+  t.after(() => stop());
+  const res = await fetch(`http://127.0.0.1:${hostPort}/api/devices/no-such-device/rename`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'X' }),
+  });
+  assert.equal(res.status, 404);
+});
+
+test('POST /api/devices/:id/display sets brightness + night mode and forwards to the badge\'s /sleep-config', async (t) => {
+  const hostPort = 48386;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}/display`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ brightness: 40, nightMode: { enabled: true, startHour: 23, endHour: 6, dimPercent: 5 } }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, applied: true });
+
+  const sleepReq = badge.requests.find((r) => r.method === 'POST' && r.url === '/sleep-config');
+  const forwarded = JSON.parse(sleepReq.body);
+  assert.equal(forwarded.brightnessPct, 40);
+  assert.equal(forwarded.nightEnabled, true);
+  assert.equal(forwarded.nightStartHour, 23);
+  assert.equal(forwarded.nightEndHour, 6);
+  assert.equal(forwarded.nightDimPercent, 5);
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices[0].display.brightness, 40);
+  assert.equal(list.devices[0].display.nightMode.enabled, true);
+});
+
+test('POST /api/devices/:id/copy-tiles clones another device\'s tile list and overrides', async (t) => {
+  const hostPort = 48387;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge: badgeA, device: a } = await pairedDevice(t, base, {}, 'Desk');
+  const { badge: badgeB, device: b } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badgeA, badgeB]);
+
+  const addRes = await fetch(`${base}/api/devices/${a.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', settings: { symbols: 'AAPL' } }),
+  });
+  assert.equal(addRes.status, 200);
+
+  const copyRes = await fetch(`${base}/api/devices/${b.id}/copy-tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: a.id }),
+  });
+  assert.equal(copyRes.status, 200);
+  const { tiles } = await copyRes.json();
+  assert.ok(tiles.length > 0);
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  const bAfter = list.devices.find((d) => d.id === b.id);
+  assert.equal(bAfter.tileCount, tiles.length);
+});
+
+test('POST /api/devices/:id/tiles rejects a feed that does not exist', async (t) => {
+  const hostPort = 48388;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, {}, 'Desk');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'no-such-feed' }),
+  });
+  assert.equal(res.status, 400);
+});
+
+test('POST /api/devices/:id/tiles/:cardId/remove drops just that device\'s tile, other devices keep it', async (t) => {
+  const hostPort = 48389;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge: badgeA, device: a } = await pairedDevice(t, base, {}, 'Desk');
+  const { badge: badgeB, device: b } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badgeA, badgeB]);
+
+  await fetch(`${base}/api/devices/${a.id}/tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginId: 'stocks', settings: { symbols: 'AAPL' } }),
+  });
+  await fetch(`${base}/api/devices/${b.id}/copy-tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: a.id }),
+  });
+
+  const listBefore = await fetch(`${base}/api/devices`).then((r) => r.json());
+  const cardId = listBefore.devices.find((d) => d.id === a.id).tileCount > 0
+    ? (await fetch(`${base}/api/state`).then((r) => r.json())).feeds.find((f) => f.id === 'stocks') && 'stocks-aapl'
+    : null;
+  assert.ok(cardId, 'expected a stocks-aapl card to exist');
+
+  const removeRes = await fetch(`${base}/api/devices/${a.id}/tiles/${cardId}/remove`, { method: 'POST' });
+  assert.equal(removeRes.status, 200);
+
+  const listAfter = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(listAfter.devices.find((d) => d.id === a.id).tileCount, 0);
+  assert.equal(listAfter.devices.find((d) => d.id === b.id).tileCount, 1, 'the other device\'s copy is untouched');
+});
+
+test('DELETE /api/devices/:id revokes the token on a reachable badge', async (t) => {
+  const hostPort = 48390;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, {}, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}`, { method: 'DELETE' });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.revoked, true);
+  assert.ok(badge.requests.some((r) => r.method === 'POST' && r.url === '/revoke'));
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices.length, 0);
+});
+
+test('DELETE /api/devices/:id on firmware with no /revoke route still forgets the device locally', async (t) => {
+  const hostPort = 48391;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, { revokeBehavior: 'not-supported' }, 'Bedside');
+  await teardownAll(t, [badge]);
+
+  const res = await fetch(`${base}/api/devices/${device.id}`, { method: 'DELETE' });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.revoked, false);
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  assert.equal(list.devices.length, 0);
+});
+
+test('DELETE /api/devices/:id on an unknown device is a 404', async (t) => {
+  const hostPort = 48392;
+  await start(hostPort);
+  t.after(() => stop());
+  const res = await fetch(`http://127.0.0.1:${hostPort}/api/devices/no-such-device`, { method: 'DELETE' });
+  assert.equal(res.status, 404);
+});
+
+// GET /api/devices/discover (mDNS) has no HTTP round-trip test, same as
+// the pre-existing /api/badge/discover it mirrors — see mdns.test.mjs for
+// unit coverage of the query/decode logic; an HTTP test here would just
+// eat the full 3s browse timeout for no extra coverage.
