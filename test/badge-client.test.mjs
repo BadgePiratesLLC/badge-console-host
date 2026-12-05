@@ -146,8 +146,9 @@ test('pushCardRemovals() does not let a stale retry delete a card that was legit
 test('a request that has already waited past the queue backlog deadline fails fast without touching the network', async () => {
   const { enqueueBadgeRequest } = __test__;
   let secondTaskRan = false;
-  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 60)));
+  const blocker = enqueueBadgeRequest('q-test-1', 80, () => new Promise((resolve) => setTimeout(resolve, 60)));
   const backlogged = enqueueBadgeRequest(
+    'q-test-1', 80,
     () => { secondTaskRan = true; return 'should never get here'; },
     { maxQueueWaitMs: 10 },
   );
@@ -160,9 +161,9 @@ test('the backlog error blames the queue, not the badge, once a call made after 
   const { enqueueBadgeRequest } = __test__;
   // A quick call enqueued and resolved AFTER `backlogged` was enqueued —
   // proof the badge was reachable the whole time `backlogged` was waiting.
-  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 30)));
-  const backlogged = enqueueBadgeRequest(() => 'should never get here', { maxQueueWaitMs: 10 });
-  const quickSuccess = enqueueBadgeRequest(() => 'ok');
+  const blocker = enqueueBadgeRequest('q-test-2', 80, () => new Promise((resolve) => setTimeout(resolve, 30)));
+  const backlogged = enqueueBadgeRequest('q-test-2', 80, () => 'should never get here', { maxQueueWaitMs: 10 });
+  const quickSuccess = enqueueBadgeRequest('q-test-2', 80, () => 'ok');
   await blocker;
   await quickSuccess;
   await assert.rejects(backlogged, /queue backlog, not a dead badge/);
@@ -171,10 +172,11 @@ test('the backlog error blames the queue, not the badge, once a call made after 
 test('the backlog error still blames the badge when the preceding queued call also failed', async () => {
   const { enqueueBadgeRequest, resetBacklogTrackingForTests } = __test__;
   resetBacklogTrackingForTests();
-  const blocker = enqueueBadgeRequest(() => new Promise((_, reject) => {
+  const blocker = enqueueBadgeRequest('q-test-3', 80, () => new Promise((_, reject) => {
     setTimeout(() => reject(new Error('badge unreachable')), 60);
   }));
   const backlogged = enqueueBadgeRequest(
+    'q-test-3', 80,
     () => { throw new Error('should never run'); },
     { maxQueueWaitMs: 10 },
   );
@@ -185,8 +187,8 @@ test('the backlog error still blames the badge when the preceding queued call al
 test('exemptFromBacklog:true runs the queued task even past the deadline, instead of fast-failing it', async () => {
   const { enqueueBadgeRequest } = __test__;
   let ran = false;
-  const blocker = enqueueBadgeRequest(() => new Promise((resolve) => setTimeout(resolve, 30)));
-  const exempt = enqueueBadgeRequest(() => { ran = true; return 'landed'; }, { maxQueueWaitMs: 10, exemptFromBacklog: true });
+  const blocker = enqueueBadgeRequest('q-test-4', 80, () => new Promise((resolve) => setTimeout(resolve, 30)));
+  const exempt = enqueueBadgeRequest('q-test-4', 80, () => { ran = true; return 'landed'; }, { maxQueueWaitMs: 10, exemptFromBacklog: true });
   await blocker;
   const result = await exempt;
   assert.equal(ran, true, 'an exempt task must run even though it waited past maxQueueWaitMs');
