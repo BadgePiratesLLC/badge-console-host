@@ -21,6 +21,7 @@ import {
 } from './devices.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
+import { start as startSleepTelemetry, stop as stopSleepTelemetry } from './sleep-telemetry.mjs';
 import { log } from './logger.mjs';
 import { checkForSelfUpdate, getCachedSelfUpdateStatus } from './self-update-check.mjs';
 import VERSION from './version.mjs';
@@ -859,6 +860,15 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
       await runtime.reconcileOrphans();
       runtime.start();
       actionServer = await startActionServer(runtime, ACTION_PORT);
+      // Nexus 5dfe58df follow-up: background /sleep-config sampling so the
+      // night schedule fix can be verified from a log file, not by
+      // touching Kevin's console. sea.isSea() (same signal
+      // binaryInvocation() above already uses) rather than an env var a
+      // deploy script could forget to set — this also keeps it off during
+      // `node --test` and plain dev runs, where it would otherwise add
+      // unrelated background HTTP traffic against every test's fake badge
+      // server.
+      if (sea.isSea()) startSleepTelemetry(runtime);
       log.info(`badge-console-host: config page at http://127.0.0.1:${port}`);
       resolve(server);
     });
@@ -867,6 +877,7 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
 
 export function stop() {
   runtime.stop();
+  stopSleepTelemetry();
   // closeAllConnections() first: an idle keep-alive socket from a fetch()
   // caller otherwise leaves close()'s callback waiting on that connection
   // to end on its own, which can take seconds to minutes depending on the
