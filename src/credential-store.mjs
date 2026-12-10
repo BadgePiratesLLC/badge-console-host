@@ -40,6 +40,19 @@ const BACKEND_TIMEOUT_MS = 8000;
 // top of file), so a cached read can never outlive a credential change.
 const cache = new Map();
 
+// Nexus 3647aa92 (PR23): getSecret can be mid-flight (awaiting a slow
+// backend tool spawn) when a concurrent setSecret/deleteSecret for the
+// same key lands. Without this, the slower getSecret resolves afterwards
+// and overwrites the cache with the stale value it started with,
+// clobbering the newer write. Each key gets a version bump on every
+// write; a getSecret in flight when that happens discards its own result
+// instead of caching it.
+const versions = new Map();
+
+function bumpVersion(key) {
+  versions.set(key, (versions.get(key) || 0) + 1);
+}
+
 function cacheKey(service, account) {
   return `${service}\u0000${account}`;
 }
@@ -274,13 +287,16 @@ export async function setSecret(service, account, value) {
   // throws), so the cache can move straight to the new plaintext value
   // instead of forcing the next getSecret to re-spawn a backend tool just
   // to learn what this call already knows.
-  cache.set(cacheKey(service, account), value);
+  const key = cacheKey(service, account);
+  bumpVersion(key);
+  cache.set(key, value);
   return result;
 }
 
 export async function getSecret(service, account) {
   const key = cacheKey(service, account);
   if (cache.has(key)) return cache.get(key);
+  const versionBefore = versions.get(key) || 0;
   let value;
   if (process.platform === 'linux') {
     if (await hasSecretTool()) {
@@ -298,7 +314,16 @@ export async function getSecret(service, account) {
       if (value === null) value = await fileGet(service, account); // covers secrets written before a keychain became available
     }
   }
-  cache.set(key, value);
+  // A concurrent setSecret/deleteSecret landed while this get was still
+  // awaiting the backend tool — its write already holds the cache for
+  // this key, which is newer than the value this call started reading.
+  // Don't clobber it (see `versions` comment above).
+  if ((versions.get(key) || 0) !== versionBefore) return cache.get(key);
+  // Never cache a miss: the backend tools above swallow a transient
+  // failure (timeout, denied dialog) into the same `null` as a genuine
+  // "not found", so caching null would make a transient failure
+  // permanent until process restart. Only a real value is worth caching.
+  if (value !== null) cache.set(key, value);
   return value;
 }
 
@@ -310,7 +335,9 @@ export async function deleteSecret(service, account) {
     if (backend) await backend.del(service, account);
   }
   await fileDelete(service, account);
-  cache.set(cacheKey(service, account), null);
+  const key = cacheKey(service, account);
+  bumpVersion(key);
+  cache.delete(key);
 }
 
 export async function hasSecret(service, account) {
