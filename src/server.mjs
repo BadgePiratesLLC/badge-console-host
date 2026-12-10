@@ -862,8 +862,13 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
       actionServer = await startActionServer(runtime, ACTION_PORT);
       // Nexus 5dfe58df follow-up: background /sleep-config sampling so the
       // night schedule fix can be verified from a log file, not by
-      // touching Kevin's console.
-      startSleepTelemetry(runtime);
+      // touching Kevin's console. sea.isSea() (same signal
+      // binaryInvocation() above already uses) rather than an env var a
+      // deploy script could forget to set — this also keeps it off during
+      // `node --test` and plain dev runs, where it would otherwise add
+      // unrelated background HTTP traffic against every test's fake badge
+      // server.
+      if (sea.isSea()) startSleepTelemetry(runtime);
       log.info(`badge-console-host: config page at http://127.0.0.1:${port}`);
       resolve(server);
     });

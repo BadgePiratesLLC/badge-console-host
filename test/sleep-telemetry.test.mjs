@@ -84,19 +84,27 @@ test('sleep-telemetry: samples a paired device on an interval and logs transitio
   const badge = fakeBadge(sleep);
   const badgePort = await listening(badge.server);
 
-  const { start, stop } = await import('../src/server.mjs');
-  const { SLEEP_HISTORY_PATH } = await import('../src/sleep-telemetry.mjs');
+  const { start, stop, runtime } = await import('../src/server.mjs');
+  const { SLEEP_HISTORY_PATH, start: startSleepTelemetry, stop: stopSleepTelemetry } = await import('../src/sleep-telemetry.mjs');
   const { updateConfig } = await import('../src/config-store.mjs');
 
   const hostPort = 48491;
   await start(hostPort);
   t.after(async () => {
+    stopSleepTelemetry();
     await stop();
     badge.server.closeAllConnections();
     await new Promise((resolve) => badge.server.close(resolve));
     updateConfig((cfg) => { cfg.devices = {}; });
     delete process.env.BADGE_SLEEP_TELEMETRY_POLL_MS;
   });
+
+  // server.mjs's own start() only wires this up inside the packaged SEA
+  // binary (sea.isSea()) — never under `node --test` or a plain dev run,
+  // so it can't add background HTTP traffic against every other test's
+  // fake badge server. Started explicitly here instead, same as the real
+  // binary would on its own.
+  startSleepTelemetry(runtime);
 
   const pairRes = await fetch(`http://127.0.0.1:${hostPort}/api/devices`, {
     method: 'POST',
