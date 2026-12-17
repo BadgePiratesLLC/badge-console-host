@@ -17,6 +17,12 @@ on:
   pull_request_review_comment:
     types: [created, edited, deleted]
 
+# Nexus 22768734: explicit least privilege ahead of the org GITHUB_TOKEN
+# default flipping to read. The gate only reads PR review comments.
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   codex-p1-gate:
     # Public repo, so a free-tier hosted runner is fine (same as ci.yml).
