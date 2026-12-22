@@ -705,3 +705,35 @@ test('POST /api/devices/:id/tiles attaches only the specific existing multi-inst
   const bIds = bTiles.tiles.map((t2) => t2.id);
   assert.deepEqual(bIds, ['stocks-aapl'], `requesting AAPL must not also pull in GOOG: ${JSON.stringify(bIds)}`);
 });
+
+test('Nexus 7fe0b8ce: console at on/23/7 with default host settings — form shows on/23/7, a dim-only save leaves schedule alone', async (t) => {
+  const hostPort = 48461;
+  await start(hostPort);
+  const base = `http://127.0.0.1:${hostPort}`;
+  const { badge, device } = await pairedDevice(t, base, { sleep: { brightnessPct: 55, nightEnabled: true, nightStartHour: 23, nightEndHour: 7, nightDimPercent: 10, nightStayDimmed: false } }, 'Desk2');
+  await teardownAll(t, [badge]);
+  // Host record stays the default (off, 22-7); the console's real schedule differs.
+
+  const list = await fetch(`${base}/api/devices`).then((r) => r.json());
+  const form = list.devices.find((x) => x.id === device.id).displayForm;
+  assert.equal(form.reachable, true);
+  assert.equal(form.nightMode.enabled, true);
+  assert.equal(form.nightMode.startHour, 23);
+  assert.equal(form.nightMode.endHour, 7);
+  assert.equal(form.brightness, 55);
+
+  badge.requests.length = 0;
+  const res = await fetch(`${base}/api/devices/${device.id}/display`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nightMode: { dimPercent: 30 } }),
+  });
+  assert.equal((await res.json()).applied, true);
+  const forwarded = JSON.parse(badge.requests.find((r) => r.method === 'POST' && r.url === '/sleep-config').body);
+  assert.equal(forwarded.nightDimPercent, 30);
+  assert.equal(forwarded.nightEnabled, undefined);
+  assert.equal(forwarded.nightStartHour, undefined);
+  const after = await fetch(`${base}/api/devices`).then((r) => r.json());
+  const nm = after.devices.find((x) => x.id === device.id).display.nightMode;
+  assert.equal(nm.enabled, true);
+  assert.equal(nm.startHour, 23);
+});

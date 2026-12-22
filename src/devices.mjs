@@ -56,6 +56,28 @@ function freshDeviceId(cfg, name) {
  * (lastPushAt/lastError) into the one status object the Devices list and
  * detail screens both render from.
  */
+/**
+ * Display-tab form state, built from the console's own /sleep-config (Nexus
+ * 7fe0b8ce). The host's stored `display` record is only a default for a
+ * console paired before 0.1.24, so prefilling from it and then saving every
+ * field overwrote the console's real night schedule. `reachable: false`
+ * means the UI must not offer Save.
+ */
+export function displayFormFromLive(sleep) {
+  if (!sleep) return { reachable: false, brightness: null, nightMode: null };
+  return {
+    reachable: true,
+    brightness: sleep.brightnessPct ?? null,
+    nightMode: {
+      enabled: sleep.nightEnabled ?? false,
+      startHour: sleep.nightStartHour ?? 22,
+      endHour: sleep.nightEndHour ?? 7,
+      dimPercent: sleep.nightDimPercent ?? 10,
+      stayDimmed: sleep.nightStayDimmed ?? true,
+    },
+  };
+}
+
 export async function deviceStatus(device, runtime) {
   const token = await getDeviceToken(device.id);
   const pushStatus = runtime.getDeviceStatus(device.id);
@@ -83,6 +105,7 @@ export async function deviceStatus(device, runtime) {
     tileCount: device.tiles === null ? null : device.tiles.length,
     display: device.display || defaultDisplay(),
     liveSleepConfig: sleep,
+    displayForm: displayFormFromLive(sleep),
   };
 }
 
@@ -337,14 +360,24 @@ export function setDeviceTileColor(deviceId, cardId, color) {
 export async function setDeviceDisplay(deviceId, patch) {
   const cfg = loadConfig();
   const device = requireDevice(cfg, deviceId);
-  const current = device.display || defaultDisplay();
+  const token = await getDeviceToken(deviceId);
+  // Night-mode edits merge onto the console's live schedule, never the host's
+  // stored default, and are refused while the console can't be read.
+  let live = null;
+  if (patch.nightMode) {
+    try {
+      live = await getSleepConfig(device.host, device.port, { timeoutMs: STATUS_TIMEOUT_MS, token });
+    } catch (e) {
+      return { applied: false, error: `Console unreachable, night mode not changed: ${e.message}` };
+    }
+  }
+  const current = live ? { ...(device.display || defaultDisplay()), nightMode: displayFormFromLive(live).nightMode } : (device.display || defaultDisplay());
   const next = {
     brightness: patch.brightness !== undefined ? patch.brightness : current.brightness,
     nightMode: { ...current.nightMode, ...(patch.nightMode || {}) },
   };
   updateConfig((c) => { c.devices[deviceId].display = next; });
 
-  const token = await getDeviceToken(deviceId);
   const body = {};
   if (patch.brightness !== undefined) body.brightnessPct = patch.brightness;
   if (patch.nightMode) {

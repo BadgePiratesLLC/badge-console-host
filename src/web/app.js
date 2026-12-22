@@ -544,8 +544,18 @@ async function renderDisplayTab() {
   container.innerHTML = '';
   if (!d) { container.innerHTML = '<p class="status-line warn">Device not found.</p>'; return; }
 
-  const display = d.display || { brightness: null, nightMode: { enabled: false, dimPercent: 10, stayDimmed: true, startHour: 22, endHour: 7 } };
-  const nm = display.nightMode || {};
+  // Prefill from the console's live settings (d.displayForm), not the host's
+  // stored default; unreachable console => say so and disable Save (7fe0b8ce).
+  const form = d.displayForm || { reachable: false, brightness: null, nightMode: null };
+  const display = { brightness: form.brightness };
+  const nm = form.nightMode || { enabled: false, dimPercent: 10, stayDimmed: true, startHour: 22, endHour: 7 };
+  const dis = form.reachable ? '' : 'disabled';
+  if (!form.reachable) {
+    const warn = document.createElement('p');
+    warn.className = 'status-line warn';
+    warn.textContent = "Can't reach this console, so its current settings are unknown. Saving is disabled until it is reachable.";
+    container.appendChild(warn);
+  }
 
   const brightTitle = document.createElement('div');
   brightTitle.className = 'section-title';
@@ -556,7 +566,7 @@ async function renderDisplayTab() {
   brightRow.className = 'row';
   brightRow.innerHTML = `
     <label>Brightness (%) <input type="number" min="1" max="100" id="display-brightness-input" placeholder="unset" style="width:5em"></label>
-    <button id="display-brightness-save-btn">Save</button>
+    <button id="display-brightness-save-btn" ${dis}>Save</button>
   `;
   container.appendChild(brightRow);
   brightRow.querySelector('#display-brightness-input').value = display.brightness ?? '';
@@ -599,7 +609,7 @@ async function renderDisplayTab() {
     <div class="row">
       <label>Start hour (0-23) <input type="number" min="0" max="23" id="night-start-input" value="${nm.startHour ?? 22}" style="width:4em"></label>
       <label>End hour (0-23) <input type="number" min="0" max="23" id="night-end-input" value="${nm.endHour ?? 7}" style="width:4em"></label>
-      <button id="night-save-btn">Save</button>
+      <button id="night-save-btn" ${dis}>Save</button>
     </div>
     <p class="helper status-line">The schedule runs on the badge itself, so it keeps working if this app is closed. This just turns it on and sets the levels remotely.</p>
   `;
