@@ -64,6 +64,8 @@ export function canonical(d) {
   const c = validateDesktop(d);
   return JSON.stringify(sortKeys(c));
 }
+/** Same content as canonical() but as an object with sorted keys, so a console that re-serializes it in the order received hashes the same bytes. */
+export function canonicalObject(d) { return sortKeys(validateDesktop(d)); }
 export const desktopHash = (d) => crypto.createHash('sha256').update(canonical(d)).digest('hex');
 
 // ---------- library ----------
@@ -261,7 +263,7 @@ export async function sendDesktop(deviceId, opts = {}) {
 
   const stageId = crypto.randomUUID();
   try {
-    const staged = await stageConsoleDesktop(device.host, device.port, token, { desktop: clean, baseRevision: current.revision, stageId });
+    const staged = await stageConsoleDesktop(device.host, device.port, token, { desktop: canonicalObject(clean), baseRevision: current.revision, stageId });
     if (staged.checksum !== desktopHash(clean)) throw new Error('The console stored something different from what we sent. It was not switched.');
     setSend(deviceId, { state: 'sending', step: 2, desktopId, message: 'Sent, waiting for the console to confirm.' });
     await commitConsoleDesktop(device.host, device.port, token, { stageId, checksum: staged.checksum });
