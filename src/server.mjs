@@ -19,6 +19,7 @@ import {
   removeDeviceTile, setDeviceTileColor, setDeviceDisplay, deviceTileDetails,
   changeDeviceWifi, deviceWifiStatus, factoryResetDevice,
 } from './devices.mjs';
+import * as desk from './desktops.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
 import { start as startSleepTelemetry, stop as stopSleepTelemetry } from './sleep-telemetry.mjs';
@@ -658,6 +659,57 @@ async function handleApi(req, res, pathname) {
   // /api/wifi, /api/factory-reset route above unchanged — these routes
   // are additive, for the new Devices list/detail screens only. ---
 
+
+  // --- Named desktops (Nexus 799184b1). Every write is refused for Kevin's own
+  // console and for real consoles until cfg.desktopSendEnabled (desktops.mjs). ---
+  const deskFail = (e) => sendJson(res, /no such/i.test(e.message) ? 404 : 400, { ok: false, error: e.message });
+
+  if (pathname === '/api/consoles' && req.method === 'GET') {
+    const out = [];
+    for (const d of Object.values(loadConfig().devices || {})) {
+      const s = await desk.desktopStatus(d);
+      out.push({ ...s, name: d.name, host: d.host });
+    }
+    return sendJson(res, 200, { consoles: out, desktops: desk.listDesktops() });
+  }
+  if (pathname === '/api/desktops/known-tiles' && req.method === 'GET') {
+    const tiles = [...runtime.cardOwner.entries()].map(([id, owner]) => {
+      const plugin = runtime.plugins.get(owner);
+      const slug = id.startsWith(`${owner}-`) ? id.slice(owner.length + 1) : null;
+      const pretty = slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : null;
+      return { id, label: plugin ? (pretty ? `${plugin.label}: ${pretty}` : plugin.label) : id };
+    });
+    return sendJson(res, 200, { tiles });
+  }
+  if (pathname === '/api/desktops' && req.method === 'GET') return sendJson(res, 200, { desktops: desk.listDesktops() });
+  if (pathname === '/api/desktops' && req.method === 'POST') {
+    try { return sendJson(res, 200, { ok: true, desktop: desk.saveDesktop(await readJsonBody(req)) }); } catch (e) { return deskFail(e); }
+  }
+  if (pathname === '/api/desktops/import' && req.method === 'POST') {
+    try { return sendJson(res, 200, { ok: true, desktop: desk.importDesktop(await readJsonBody(req)) }); } catch (e) { return deskFail(e); }
+  }
+  if (pathname.match(/^\/api\/desktops\/[^/]+(\/(copy|rename|export))?$/)) {
+    const [, , , id, action] = pathname.split('/');
+    try {
+      if (req.method === 'DELETE' && !action) { desk.deleteDesktop(id); return sendJson(res, 200, { ok: true }); }
+      if (req.method === 'GET' && !action) return sendJson(res, 200, { desktop: desk.getDesktop(id) });
+      if (req.method === 'GET' && action === 'export') return sendJson(res, 200, desk.exportDesktop(id));
+      if (req.method === 'POST' && action === 'copy') return sendJson(res, 200, { ok: true, desktop: desk.copyDesktop(id, (await readJsonBody(req)).name) });
+      if (req.method === 'POST' && action === 'rename') return sendJson(res, 200, { ok: true, desktop: desk.renameDesktop(id, (await readJsonBody(req)).name) });
+    } catch (e) { return deskFail(e); }
+  }
+  if (pathname.match(/^\/api\/devices\/[^/]+\/desktop\/(assign|send|go-back|cancel|adopt)$/) && req.method === 'POST') {
+    const [, , , deviceId, , action] = pathname.split('/');
+    const body = await readJsonBody(req);
+    try {
+      if (action === 'assign') { desk.assignDesktop(deviceId, body.desktopId); return sendJson(res, 200, { ok: true }); }
+      if (action === 'send') return sendJson(res, 200, { ok: true, ...(await desk.sendDesktop(deviceId, { confirm: body.confirm === true, overwrite: body.overwrite === true, desktopId: body.desktopId })) });
+      if (action === 'go-back') return sendJson(res, 200, { ok: true, ...(await desk.goBack(deviceId)) });
+      if (action === 'cancel') return sendJson(res, 200, { ok: true, ...desk.cancelWaitingSend(deviceId) });
+      if (action === 'adopt') return sendJson(res, 200, { ok: true, desktop: await desk.adoptConsoleDesktop(deviceId, body.name) });
+    } catch (e) { return deskFail(e); }
+  }
+
   if (pathname === '/api/devices' && req.method === 'GET') {
     return sendJson(res, 200, { devices: await listDevices(runtime) });
   }
@@ -859,6 +911,8 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
       // badge for a whole poll cycle (or forever, for a disabled feed).
       await runtime.reconcileOrphans();
       runtime.start();
+      // Sends that were waiting on an offline console are retried here (Nexus 799184b1).
+      if (process.env.BADGE_DESKTOP_RETRY_MS !== '0') { waitingTimer = setInterval(() => { desk.flushWaitingSends().catch(() => {}); }, Number(process.env.BADGE_DESKTOP_RETRY_MS) || 30000); waitingTimer.unref?.(); }
       actionServer = await startActionServer(runtime, ACTION_PORT);
       // Nexus 5dfe58df follow-up: background /sleep-config sampling so the
       // night schedule fix can be verified from a log file, not by
@@ -875,7 +929,9 @@ export function start(port = Number(process.env.BADGE_CONSOLE_HOST_PORT || 4173)
   });
 }
 
+let waitingTimer = null;
 export function stop() {
+  if (waitingTimer) clearInterval(waitingTimer);
   runtime.stop();
   stopSleepTelemetry();
   // closeAllConnections() first: an idle keep-alive socket from a fetch()

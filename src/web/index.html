@@ -14,6 +14,18 @@
   <div id="ha-overlap-banner" class="status-line" style="display:none"></div>
 </header>
 
+<section id="consoles-section">
+  <h2>Consoles</h2>
+  <p class="tagline">Each console, the screen setup it runs, and its software. Values are what the console last reported.</p>
+  <div id="consoles-list-view">
+    <div id="consoles-grid" class="consoles-grid">loading&hellip;</div>
+    <p class="status-line">Nothing changes on a console until that console confirms it.</p>
+    <div class="row"><button id="setups-manage-btn">Screen setups&hellip;</button></div>
+  </div>
+  <div id="setups-view" style="display:none"></div>
+  <div id="console-page-view" style="display:none"></div>
+</section>
+
 <section id="devices-section">
   <h2>1. Devices</h2>
   <p class="tagline">Pair as many badges as you like — one on the desk, one at the bedside, however many you want. Each keeps its own tiles, brightness, and night-mode schedule. Feeds (weather, sports, stocks, &hellip;) are fetched once and shared across all of them.</p>
@@ -80,5 +92,6 @@
 </footer>
 
 <script src="/app.js"></script>
+<script src="/consoles.js"></script>
 </body>
 </html>

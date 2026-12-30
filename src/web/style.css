@@ -48,3 +48,29 @@ code { background: #8882; padding: 0.1rem 0.3rem; border-radius: 4px; }
 .device-tabs { display: flex; gap: 0.25rem; margin: 0.75rem 0; border-bottom: 1px solid #8883; }
 .device-tab { background: none; border: none; border-bottom: 2px solid transparent; padding: 0.4rem 0.8rem; cursor: pointer; font-weight: 600; color: #666; }
 .device-tab.active { color: inherit; border-bottom-color: currentColor; }
+
+/* Consoles page (Nexus 799184b1, Kare 9033201e). 44px touch targets, 14px+ text. */
+.consoles-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.75rem; }
+.console-card { border: 1px solid #8883; border-left: 6px solid #1a7f37; border-radius: 8px; padding: 0.75rem; cursor: pointer; }
+.console-card.offline { border-left-color: #8a5a2b; }
+.console-card h3 { margin: 0 0 0.25rem; font-size: 1.05rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.console-card dl { display: grid; grid-template-columns: auto 1fr; gap: 0.15rem 0.6rem; margin: 0.4rem 0; font-size: 0.9rem; }
+.console-card dt { color: #666; } .console-card dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.consoles-page button, #consoles-section button { min-height: 44px; }
+.goback-bar { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; background: #8881; border: 1px solid #8883; border-radius: 8px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
+.send-bar { width: 100%; font-size: 1rem; font-weight: 600; background: #0969da; color: #fff; border: none; border-radius: 8px; margin: 0.5rem 0; }
+.send-bar:disabled { background: #8885; color: #666; cursor: default; }
+.send-state { border-radius: 8px; padding: 0.6rem 0.75rem; margin: 0.5rem 0; font-size: 1rem; }
+.send-state.amber { background: #9a67001a; color: #7a5200; } .send-state.green { background: #1a7f371a; color: #1a7f37; } .send-state.red { background: #cf222e1a; color: #cf222e; }
+.steps { display: flex; gap: 0.4rem; margin-top: 0.4rem; } .steps span { flex: 1; height: 6px; border-radius: 3px; background: #8884; } .steps span.on { background: currentColor; }
+.changes-box { background: #fff8c5; color: #4d3800; border: 1px solid #d4a72c; border-radius: 8px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; font-size: 0.95rem; }
+.screen-pic { width: 320px; max-width: 100%; aspect-ratio: 4 / 3; background: #111; border-radius: 6px; padding: 8px; box-sizing: border-box; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; align-content: start; }
+.screen-pic { color: #ccc; }
+.screen-pic .tile { background: #263447; color: #fff; border-radius: 6px; padding: 6px; min-height: 52px; display: flex; flex-direction: column; justify-content: space-between; min-width: 0; font-size: 12px; }
+.screen-pic .tile .t-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.screen-pic .tile .t-val { flex: none; white-space: nowrap; font-weight: 700; }
+.pics { display: flex; gap: 1rem; flex-wrap: wrap; } .pics figure { margin: 0; } .pics figcaption { font-size: 0.9rem; margin-bottom: 0.3rem; }
+.tile-row { display: flex; align-items: center; gap: 0.5rem; border-top: 1px solid #8883; padding: 0.3rem 0; }
+.tile-row .t-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-radio { display: flex; align-items: center; gap: 0.5rem; min-height: 44px; font-size: 1rem; flex-direction: row; }
+@media (max-width: 480px) { .consoles-grid { grid-template-columns: 1fr 1fr; } .console-card dl { grid-template-columns: 1fr; } }

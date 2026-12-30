@@ -73,6 +73,7 @@ fs.writeFileSync(seaConfigPath, JSON.stringify({
   assets: {
     'web/index.html': path.join(ROOT, 'src', 'web', 'index.html'),
     'web/app.js': path.join(ROOT, 'src', 'web', 'app.js'),
+    'web/consoles.js': path.join(ROOT, 'src', 'web', 'consoles.js'),
     'web/style.css': path.join(ROOT, 'src', 'web', 'style.css'),
   },
 }, null, 2));
