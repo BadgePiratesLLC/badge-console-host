@@ -20,6 +20,7 @@ import {
   changeDeviceWifi, deviceWifiStatus, factoryResetDevice,
 } from './devices.mjs';
 import * as desk from './desktops.mjs';
+import * as conOta from './console-ota.mjs';
 import { PluginRuntime } from './plugin-runtime.mjs';
 import { start as startActionServer } from './action-server.mjs';
 import { start as startSleepTelemetry, stop as stopSleepTelemetry } from './sleep-telemetry.mjs';
@@ -696,6 +697,14 @@ async function handleApi(req, res, pathname) {
       if (req.method === 'GET' && action === 'export') return sendJson(res, 200, desk.exportDesktop(id));
       if (req.method === 'POST' && action === 'copy') return sendJson(res, 200, { ok: true, desktop: desk.copyDesktop(id, (await readJsonBody(req)).name) });
       if (req.method === 'POST' && action === 'rename') return sendJson(res, 200, { ok: true, desktop: desk.renameDesktop(id, (await readJsonBody(req)).name) });
+    } catch (e) { return deskFail(e); }
+  }
+  if (pathname.match(/^\/api\/devices\/[^/]+\/ota\/(status|check|update)$/)) {
+    const [, , , deviceId, , action] = pathname.split('/');
+    try {
+      if (req.method === 'GET' && action === 'status') return sendJson(res, 200, await conOta.consoleOtaStatus(deviceId));
+      if (req.method === 'POST' && action === 'check') return sendJson(res, 200, await conOta.consoleOtaCheck(deviceId));
+      if (req.method === 'POST' && action === 'update') return sendJson(res, 200, await conOta.consoleOtaUpdate(deviceId, { confirm: (await readJsonBody(req)).confirm === true }));
     } catch (e) { return deskFail(e); }
   }
   if (pathname.match(/^\/api\/devices\/[^/]+\/desktop\/(assign|send|go-back|cancel|adopt)$/) && req.method === 'POST') {

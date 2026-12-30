@@ -52,12 +52,21 @@ export function startSimConsole({ token = 'sim-token', mac = 'aa:bb:cc:00:00:01'
         state.current = { ...prev, revision: state.current.revision + 1 };
         return send(200, { ok: true, revision: state.current.revision });
       }
+      if (req.method === 'GET' && req.url === '/ota-status') return send(200, { currentVersion: state.firmware, availableVersion: state.available || null, checking: false });
+      if (req.method === 'POST' && req.url === '/ota-check') return send(200, { ok: true });
+      if (req.method === 'POST' && req.url === '/ota-update') {
+        if (!state.available) return send(409, { error: 'no update available - POST /ota-check first' });
+        if (state.faults.otaFails) { req.socket.destroy(); return; }
+        state.firmware = state.available; state.available = null;
+        return send(200, { ok: true });
+      }
       return send(404, { error: 'not found' });
     });
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     port: server.address().port, state, faults: state.faults,
     edit(patch) { state.current = { ...state.current, ...patch, revision: state.current.revision + 1 }; },
+    setAvailable(v) { state.available = v; },
     setOnline(v) { state.online = v; },
     close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(r); }),
   })));

@@ -35,3 +35,6 @@ export const stageConsoleDesktop = (h, p, token, body) => call(h, p, 'POST', '/d
 export const commitConsoleDesktop = (h, p, token, body) => call(h, p, 'POST', '/desktop/commit', token, body);
 export const rollbackConsoleDesktop = (h, p, token) => call(h, p, 'POST', '/desktop/rollback', token, {});
 export const getConsoleInfo = (h, p, token, o) => call(h, p, 'GET', '/device', token, null, o?.timeoutMs);
+export const getConsoleOtaStatus = (h, p, token, o) => call(h, p, 'GET', '/ota-status', token, null, o?.timeoutMs);
+export const checkConsoleOta = (h, p, token) => call(h, p, 'POST', '/ota-check', token, {});
+export const updateConsoleOta = (h, p, token, timeoutMs) => call(h, p, 'POST', '/ota-update', token, {}, timeoutMs);

@@ -160,7 +160,7 @@ export function isProtected(device, info) {
   if (mac) return PROTECTED_MACS.includes(mac);
   return device.id === 'desk' && !device.simulated; // unknown MAC on the legacy desk entry: assume it is Kevin's
 }
-function assertWritable(cfg, device, info) {
+export function assertWritable(cfg, device, info) {
   if (isProtected(device, info)) throw new Error(`${device.name} is read only here. Nothing can be sent to it from this app.`);
   if (!device.simulated && !cfg.desktopSendEnabled) {
     throw new Error('Sending to real consoles is switched off until the way back is signed off.');
