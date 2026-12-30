@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { formatCount } from '../format-count.mjs';
 
 export const id = 'openclaw';
 export const label = 'OpenClaw activity';
@@ -80,7 +81,7 @@ export async function poll() {
       {
         id: 'openclaw-activity',
         title: 'OpenClaw',
-        value: todayCount,
+        value: formatCount(todayCount),
         unit: 'today',
         subtitle: minutesSinceLast === null ? 'no timestamped rows yet' : `last active ${minutesSinceLast}m ago`,
         state: 'neutral',
@@ -91,7 +92,7 @@ export async function poll() {
       {
         id: 'openclaw-24h',
         title: 'OpenClaw 24h',
-        value: last24hCount,
+        value: formatCount(last24hCount),
         unit: 'invocations',
         subtitle: `host: ${os.hostname()}`,
         state: 'neutral',

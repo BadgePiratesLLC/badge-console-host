@@ -15,6 +15,8 @@
 // below rather than guessing at the other endpoints' response shapes with
 // no live key to verify them against.
 
+import { formatCount } from '../format-count.mjs';
+
 export const id = 'openai';
 export const label = 'OpenAI usage';
 export const description = 'Spend for the selected period (all services) and completions token usage (other usage types, e.g. embeddings/images/audio, are not counted), via the OpenAI organization Usage/Costs API.';
@@ -145,7 +147,7 @@ export async function poll(ctx) {
       {
         id: 'openai-tokens',
         title: 'OpenAI Tokens',
-        value: totalTokens,
+        value: formatCount(totalTokens),
         unit: ' tok',
         subtitle,
         state: 'neutral',

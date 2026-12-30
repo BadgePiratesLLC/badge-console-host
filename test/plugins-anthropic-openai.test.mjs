@@ -114,7 +114,7 @@ test('anthropic plugin sums usage + cost into the two expected cards on success'
       const tokens = result.cards.find((c) => c.id === 'anthropic-tokens');
       assert.equal(spend.value, '2.00');
       assert.equal(spend.unit, '$');
-      assert.equal(tokens.value, 170);
+      assert.equal(tokens.value, '170'); // text since Nexus 7570e7e5
     },
   );
 });
@@ -179,7 +179,7 @@ test('anthropic plugin pages through has_more/next_page instead of stopping at p
     },
     async () => {
       const result = await pollAnthropic({ settings: {}, getSecret: async () => 'a-key' });
-      assert.equal(result.cards.find((c) => c.id === 'anthropic-tokens').value, 105);
+      assert.equal(result.cards.find((c) => c.id === 'anthropic-tokens').value, '105');
     },
   );
 });
@@ -262,7 +262,7 @@ test('openai plugin sums usage + costs into the two expected cards on success', 
       const tokens = result.cards.find((c) => c.id === 'openai-tokens');
       assert.equal(spend.value, '4.00');
       assert.equal(spend.unit, '$');
-      assert.equal(tokens.value, 255);
+      assert.equal(tokens.value, '255');
     },
   );
 });
@@ -330,4 +330,29 @@ test('openai plugin pages through has_more/next_page instead of stopping at page
       assert.equal(result.cards.find((c) => c.id === 'openai-spend').value, '3.50');
     },
   );
+});
+
+// Nexus 7570e7e5 (Kevin: "i am human"): a real-sized token count reaches the
+// console as exact text with commas, never a bare number the old firmware
+// would turn into "1.23457e+07".
+test('anthropic token count is sent as exact comma text, 12,345,678 and 9,999,999,999', async () => {
+  for (const [rowTokens, want] of [[12345678, '12,345,678'], [9999999999, '9,999,999,999']]) {
+    await withMockFetch(
+      async (url) => {
+        const u = String(url);
+        if (u.includes('usage_report')) {
+          return jsonResponse(200, {
+            data: [{ results: [{ uncached_input_tokens: rowTokens, output_tokens: 0, cache_read_input_tokens: 0 }] }],
+          });
+        }
+        return jsonResponse(200, { data: [{ results: [{ amount: { value: 1 } }] }] });
+      },
+      async () => {
+        const result = await pollAnthropic({ settings: {}, getSecret: async () => 'a-key' });
+        const tokens = result.cards.find((c) => c.id === 'anthropic-tokens');
+        assert.equal(tokens.value, want);
+        assert.ok(tokens.value.length <= 15, 'must fit the console card value buffer (15 chars)');
+      },
+    );
+  }
 });
