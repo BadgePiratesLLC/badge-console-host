@@ -12,6 +12,8 @@
 // fetchAllBuckets() for the reasoning, mirrored here as periodRange()/
 // fetchAllBuckets().
 
+import { formatCount } from '../format-count.mjs';
+
 export const id = 'anthropic';
 export const label = 'Anthropic usage';
 export const description = 'Token usage and spend for the selected period, via the Anthropic Admin API.';
@@ -140,7 +142,7 @@ export async function poll(ctx) {
         // would ellipsize the same way "OPENAI TOKENS" did. Icon+color
         // already say "Anthropic"; the unit suffix carries "tokens".
         title: 'Anthropic',
-        value: totalTokens,
+        value: formatCount(totalTokens),
         unit: ' tok',
         subtitle,
         state: 'neutral',

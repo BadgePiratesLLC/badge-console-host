@@ -127,7 +127,7 @@ test('openclaw plugin reads a real-shaped local invocation log', async () => {
     const result = await pollOpenClaw({ settings: {}, getSecret: async () => null });
     assert.equal(result.cards.length, 2);
     assert.equal(result.cards[0].id, 'openclaw-activity');
-    assert.equal(result.cards[0].value, 1);
+    assert.equal(result.cards[0].value, '1');
   } finally {
     restoreHome();
   }
