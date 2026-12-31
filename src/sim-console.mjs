@@ -3,6 +3,7 @@
 //   sim.faults.dropCommit   commit never answers and nothing switches (power cut after stage)
 //   sim.faults.cutAfterCommit  switches, but the answer is lost (power cut right after)
 //   sim.faults.corruptStage  stored copy differs from what was sent
+//   sim.faults.neverApply   stores and switches the saved desktop but never draws it (the 12-31 firmware gap)
 //   sim.edit(patch)         someone edits on the console itself (revision +1)
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -17,7 +18,7 @@ export function startSimConsole({ token = 'sim-token', mac = 'aa:bb:cc:00:00:01'
     current: { revision: 1, ...(desktop || { name: 'Desk', kind: 'Desk', tiles: ['weather-home', 'stocks-aapl'], cardOverrides: {}, display: { brightness: null, nightMode: { enabled: false, dimPercent: 10, stayDimmed: false, startHour: 22, endHour: 7 } } }) },
     previous: null, staged: null, faults: {}, requests: [], lastStart: Date.now(),
   };
-  const view = () => ({ ...state.current, board: 'CC13', lastStart: state.lastStart, mac, previous: state.previous ? { name: state.previous.name, revision: state.previous.revision, at: state.previous.at } : null });
+  const view = () => ({ ...state.current, appliedRevision: state.faults.neverApply ? 0 : state.current.revision, shownTiles: state.faults.neverApply ? [] : state.current.tiles, board: 'CC13', lastStart: state.lastStart, mac, previous: state.previous ? { name: state.previous.name, revision: state.previous.revision, at: state.previous.at } : null });
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });

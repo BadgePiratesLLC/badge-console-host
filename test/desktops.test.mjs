@@ -86,6 +86,17 @@ test('console stores something different: not confirmed, not switched', async ()
   await sim.close();
 });
 
+test('console holds the desktop but never draws it: NOT confirmed (12-31 gap)', async () => {
+  const sim = await startSimConsole({ token: 't4b' });
+  await addConsole('c4b', sim);
+  D.assignDesktop('c4b', mk('Stored only', ['q', 'r']).id);
+  sim.faults.neverApply = true;
+  const r = await D.sendDesktop('c4b', { confirm: true });
+  assert.equal(r.state, 'failed');
+  assert.match(r.message, /did not report/);
+  await sim.close();
+});
+
 test('wrong token: nothing changed, plain message', async () => {
   const sim = await startSimConsole({ token: 'right' });
   await addConsole('c5', sim);

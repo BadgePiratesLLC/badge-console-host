@@ -287,7 +287,14 @@ export async function sendDesktop(deviceId, opts = {}) {
 async function verifyOnConsole(device, token, clean) {
   const c = await getConsoleDesktop(device.host, device.port, token);
   const reported = { name: c.name, kind: c.kind, tiles: c.tiles, cardOverrides: c.cardOverrides || {}, display: c.display };
-  return canonical(reported) === canonical(clean) ? c : null;
+  if (canonical(reported) !== canonical(clean)) return null;
+  // "Confirmed" means the console is SHOWING it, not just holding it (Kevin/Jared 12-31): it must say it applied this
+  // revision, and what it draws must be this desktop's tiles in this desktop's order.
+  if (c.appliedRevision !== c.revision) return null;
+  if (!Array.isArray(c.shownTiles)) return null;
+  let at = -1;
+  for (const id of c.shownTiles) { const i = clean.tiles.indexOf(id, at + 1); if (i < 0) return null; at = i; }
+  return c;
 }
 
 function recordConfirmed(device, desktop, c) {
