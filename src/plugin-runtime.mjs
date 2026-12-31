@@ -75,6 +75,14 @@ export class PluginRuntime {
     this.status = new Map(); // feedId -> { lastSuccess, lastError, nextPollAt, cardCount }
     this.timers = new Map();
     this.pendingPolls = new Map(); // pluginId -> debounce timer for reschedule(pluginId)'s immediate poll
+    // Bumped by stop(). A poll already in flight when stop() runs
+    // (clearInterval can't cancel it) must not write cardOwner / push to
+    // devices afterwards: in tests that write landed after the next test's
+    // cleanup and leaked a stray card id into it (Nexus 1f771ace). A counter,
+    // not a boolean: server.mjs's runtime is a module singleton that tests
+    // (and a restart) stop() then start() again, and polls begun AFTER that
+    // restart must still count.
+    this.generation = 0;
     this.cardOwner = new Map(); // cardId -> pluginId, last plugin to push that id
     // Nexus fc835411: per (deviceId, pluginId) pair, the set of card ids
     // last successfully pushed to that device for that plugin — lets
@@ -153,6 +161,7 @@ export class PluginRuntime {
     const ownedBefore = [...this.cardOwner.entries()]
       .filter(([, owner]) => owner === plugin.id)
       .map(([id]) => id);
+    const generationAtStart = this.generation;
     const ctx = {
       settings: feedCfg.settings || {},
       getSecret: (account) => getSecret(SERVICE, account),
@@ -174,6 +183,7 @@ export class PluginRuntime {
       return { ok: false, error: e.message };
     }
     clearTimeout(timeoutHandle);
+    if (this.generation !== generationAtStart) return { ok: false, error: 'runtime stopped' };
     if (!result || !Array.isArray(result.cards)) {
       const status = this.status.get(plugin.id);
       status.lastError = { message: 'Plugin returned no cards array (contract violation).', at: Date.now() };
@@ -738,6 +748,7 @@ export class PluginRuntime {
   }
 
   stop() {
+    this.generation += 1;
     for (const t of this.timers.values()) clearInterval(t);
     this.timers.clear();
     for (const t of this.pendingPolls.values()) clearTimeout(t);
